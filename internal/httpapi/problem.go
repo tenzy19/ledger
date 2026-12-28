@@ -22,6 +22,9 @@ var (
 	errUnknownPath     = &problem{status: http.StatusNotFound, code: "not_found", title: "Unknown path"}
 	errWrongMethod     = &problem{status: http.StatusMethodNotAllowed, code: "method_not_allowed", title: "Method not allowed"}
 	errAccountNotFound = &problem{status: http.StatusNotFound, code: "account_not_found", title: "Account not found"}
+	errNotActive       = &problem{status: http.StatusUnprocessableEntity, code: "account_not_active", title: "Account is not active"}
+	errCurrency        = &problem{status: http.StatusUnprocessableEntity, code: "currency_mismatch", title: "Currencies differ"}
+	errNoFunds         = &problem{status: http.StatusUnprocessableEntity, code: "insufficient_funds", title: "Insufficient funds"}
 	errTryAgain        = &problem{status: http.StatusServiceUnavailable, code: "try_again", title: "Try again later"}
 	errInternal        = &problem{status: http.StatusInternalServerError, code: "internal_error", title: "Internal error"}
 )
@@ -43,6 +46,18 @@ func toProblem(err error) *problem {
 		return invalidRequest("owner_ref must be 1 to 100 characters without control characters")
 	case errors.Is(err, domain.ErrUnsupportedCurrency):
 		return invalidRequest("currency must be KZT or USD")
+	case errors.Is(err, domain.ErrInvalidAmount):
+		return invalidRequest("amount must be from 1 to 1000000000000000 in minor units")
+	case errors.Is(err, domain.ErrInvalidDescription):
+		return invalidRequest("description must be at most 400 characters without control characters")
+	case errors.Is(err, domain.ErrSameAccount):
+		return invalidRequest("from_account and to_account must differ")
+	case errors.Is(err, domain.ErrAccountNotActive):
+		return errNotActive
+	case errors.Is(err, domain.ErrCurrencyMismatch):
+		return errCurrency
+	case errors.Is(err, domain.ErrInsufficientFunds):
+		return errNoFunds
 	case errors.Is(err, app.ErrUnavailable):
 		return errTryAgain
 	}

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"time"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
@@ -25,7 +26,7 @@ func NewStore(pool *pgxpool.Pool) *Store {
 }
 
 // accountColumns перечисляет колонки в том порядке, в котором их читает scanAccount.
-const accountColumns = `id, iban, owner_ref, kind, status, currency, balance, held, created_at`
+const accountColumns = `id, iban, owner_ref, kind, status, currency, balance, held, allow_negative, last_booking_date, created_at`
 
 // NextAccountNumber берёт следующий номер из последовательности. Два запроса
 // никогда не получат один номер, даже из разных экземпляров сервиса.
@@ -59,8 +60,10 @@ func scanAccount(row pgx.Row) (domain.Account, error) {
 		id            [16]byte
 		currency      domain.Currency
 		balance, held int64
+		lastBooking   *time.Time
 	)
-	err := row.Scan(&id, &a.IBAN, &a.OwnerRef, &a.Kind, &a.Status, &currency, &balance, &held, &a.CreatedAt)
+	err := row.Scan(&id, &a.IBAN, &a.OwnerRef, &a.Kind, &a.Status, &currency, &balance, &held,
+		&a.AllowNegative, &lastBooking, &a.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Account{}, domain.ErrAccountNotFound
 	}
@@ -71,6 +74,9 @@ func scanAccount(row pgx.Row) (domain.Account, error) {
 	a.ID = id
 	a.Balance = domain.Money{Minor: balance, Currency: currency}
 	a.Held = domain.Money{Minor: held, Currency: currency}
+	if lastBooking != nil {
+		a.LastBookingDate = domain.DateOf(*lastBooking)
+	}
 	a.CreatedAt = a.CreatedAt.UTC()
 	return a, nil
 }

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ledger
-  version: 0.1.0
+  version: 0.2.0
   description: |
     Учебный сервис банковского учёта. Суммы передаются целым числом в тиынах
     или центах.
@@ -61,6 +61,94 @@ paths:
         "500": { $ref: "#/components/responses/Problem" }
         "503": { $ref: "#/components/responses/Problem" }
 
+  /v1/deposits:
+    post:
+      summary: Пополнить счёт со счёта банка
+      description: Повтор запроса пока пополнит счёт второй раз.
+      parameters:
+        - $ref: "#/components/parameters/ClientId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [to_account, amount, currency]
+              properties:
+                to_account: { $ref: "#/components/schemas/ClientAccountId" }
+                amount: { $ref: "#/components/schemas/Amount" }
+                currency: { $ref: "#/components/schemas/Currency" }
+                description: { $ref: "#/components/schemas/Description" }
+            example:
+              to_account: 01a2bd33-355f-7940-927b-14743e620068
+              amount: 1000000
+              currency: KZT
+              description: Касса
+      responses:
+        "201":
+          description: Деньги зачислены
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transaction_id, booking_date]
+                properties:
+                  transaction_id: { type: string, format: uuid }
+                  booking_date: { $ref: "#/components/schemas/BookingDate" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "500": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+
+  /v1/transfers:
+    post:
+      summary: Перевести деньги между клиентскими счетами
+      description: Повтор запроса пока переведёт деньги второй раз.
+      parameters:
+        - $ref: "#/components/parameters/ClientId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [from_account, to_account, amount, currency]
+              properties:
+                from_account: { $ref: "#/components/schemas/ClientAccountId" }
+                to_account: { $ref: "#/components/schemas/ClientAccountId" }
+                amount: { $ref: "#/components/schemas/Amount" }
+                currency: { $ref: "#/components/schemas/Currency" }
+                description: { $ref: "#/components/schemas/Description" }
+            example:
+              from_account: 01a2bd33-355f-7940-927b-14743e620068
+              to_account: 01a2bd33-7c1e-7a52-8d0f-3b1f5a9e2c44
+              amount: 150000
+              currency: KZT
+              description: Перевод
+      responses:
+        "201":
+          description: Деньги переведены
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transaction_id, booking_date, from_balance_after]
+                properties:
+                  transaction_id: { type: string, format: uuid }
+                  booking_date: { $ref: "#/components/schemas/BookingDate" }
+                  from_balance_after:
+                    type: integer
+                    format: int64
+                    description: Остаток отправителя. Остаток получателя не показывается.
+        "400": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "500": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+
   /healthz:
     get:
       summary: Процесс жив
@@ -95,6 +183,29 @@ components:
       type: string
       enum: [KZT, USD]
 
+    ClientAccountId:
+      type: string
+      format: uuid
+      description: Клиентский счёт. На счета самого банка ответ будет account_not_found.
+
+    Amount:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 1000000000000000
+      description: Сумма в тиынах или центах.
+
+    Description:
+      type: string
+      maxLength: 400
+      default: ""
+      description: Назначение, без управляющих знаков.
+
+    BookingDate:
+      type: string
+      format: date
+      description: Операционный день по времени Алматы.
+
     Account:
       type: object
       required: [id, iban, owner_ref, currency, status, balance, held, available, created_at]
@@ -118,6 +229,15 @@ components:
         status: { type: integer }
         code:
           type: string
-          enum: [invalid_request, not_found, method_not_allowed, account_not_found, try_again, internal_error]
+          enum:
+            - invalid_request
+            - not_found
+            - method_not_allowed
+            - account_not_found
+            - account_not_active
+            - currency_mismatch
+            - insufficient_funds
+            - try_again
+            - internal_error
         detail: { type: string }
         request_id: { type: string }

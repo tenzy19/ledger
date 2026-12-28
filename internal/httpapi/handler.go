@@ -10,6 +10,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/tenzy19/ledger/internal/app"
 	"github.com/tenzy19/ledger/internal/domain"
 )
 
@@ -17,6 +18,12 @@ import (
 type Accounts interface {
 	Open(ctx context.Context, ownerRef, currency string) (domain.Account, error)
 	Get(ctx context.Context, id uuid.UUID) (domain.Account, error)
+}
+
+// Payments — сценарии с деньгами, которые нужны обработчикам.
+type Payments interface {
+	Deposit(ctx context.Context, d app.Deposit) (app.Receipt, error)
+	Transfer(ctx context.Context, t app.Transfer) (app.Receipt, error)
 }
 
 // pingTimeout — сколько ждать ответа базы на проверку готовности.
@@ -72,14 +79,17 @@ func writeStatus(w http.ResponseWriter, status int, text string) {
 
 type api struct {
 	accounts Accounts
+	payments Payments
 	logger   *slog.Logger
 	timeout  time.Duration
 }
 
 // NewHandler собирает маршруты сервиса. requestTimeout ограничивает работу над
 // одним запросом вместе с запросами в базу.
-func NewHandler(accounts Accounts, health *Health, logger *slog.Logger, requestTimeout time.Duration) http.Handler {
-	a := &api{accounts: accounts, logger: logger, timeout: requestTimeout}
+func NewHandler(
+	accounts Accounts, payments Payments, health *Health, logger *slog.Logger, requestTimeout time.Duration,
+) http.Handler {
+	a := &api{accounts: accounts, payments: payments, logger: logger, timeout: requestTimeout}
 
 	routes := []struct {
 		method, path string
@@ -89,6 +99,8 @@ func NewHandler(accounts Accounts, health *Health, logger *slog.Logger, requestT
 		{http.MethodGet, "/readyz", http.HandlerFunc(health.readyz)},
 		{http.MethodPost, "/v1/accounts", a.handle(a.openAccount)},
 		{http.MethodGet, "/v1/accounts/{id}", a.handle(a.getAccount)},
+		{http.MethodPost, "/v1/deposits", a.handle(a.deposit)},
+		{http.MethodPost, "/v1/transfers", a.handle(a.transfer)},
 	}
 
 	// Сам ServeMux ответил бы на чужой путь и метод простым текстом. Маршрут без

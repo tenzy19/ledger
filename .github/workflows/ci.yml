@@ -53,13 +53,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: make up
-      - name: Открыть счёт и прочитать его
+      - name: Открыть счета, пополнить и перевести
         run: |
-          curl --fail --silent --show-error localhost:8080/readyz
-          curl --fail --silent --show-error -D headers.txt \
-            -H 'X-Client-Id: ci' -d '{"owner_ref":"ci","currency":"KZT"}' localhost:8080/v1/accounts
-          location=$(tr -d '\r' < headers.txt | sed -n 's/^Location: //p')
-          curl --fail --silent --show-error "localhost:8080$location"
+          api() { curl --fail-with-body --silent --show-error -H 'X-Client-Id: ci' "localhost:8080$@"; }
+          api /readyz
+          from=$(api /v1/accounts -d '{"owner_ref":"ci","currency":"KZT"}' | jq -er .id)
+          to=$(api /v1/accounts -d '{"owner_ref":"ci","currency":"KZT"}' | jq -er .id)
+          api /v1/deposits -d "{\"to_account\":\"$from\",\"amount\":1000,\"currency\":\"KZT\"}"
+          api /v1/transfers -d "{\"from_account\":\"$from\",\"to_account\":\"$to\",\"amount\":400,\"currency\":\"KZT\"}"
+          api "/v1/accounts/$from" | jq -e '.balance == 600'
+          api "/v1/accounts/$to" | jq -e '.balance == 400'
       - name: Остановить по сигналу
         run: |
           docker compose stop api
