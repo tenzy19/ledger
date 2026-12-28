@@ -1,0 +1,49 @@
+# Окружение для разработки на своей машине: база, миграции и сервис.
+# Пароль ниже — не секрет: база слушает только 127.0.0.1 и живёт на ноутбуке.
+name: ledger
+
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ledger
+      POSTGRES_DB: ledger
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # С восемнадцатой версии образ хранит данные в подкаталоге этого тома.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      # По TCP: при первом запуске образ сначала поднимает временный сервер,
+      # который слушает только unix-сокет.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ledger", "-d", "ledger"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  migrate:
+    image: ledger
+    build: .
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://ledger:ledger@db:5432/ledger?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    image: ledger
+    environment:
+      DATABASE_URL: postgres://ledger:ledger@db:5432/ledger?sslmode=disable
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    # Сервис доделывает начатое до 15 секунд, Docker должен ждать дольше.
+    stop_grace_period: 20s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:
