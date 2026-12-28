@@ -148,6 +148,12 @@ func TestErrors(t *testing.T) {
 		{name: "не JSON", method: "POST", path: "/v1/accounts", body: "owner", status: 400, code: "invalid_request"},
 		{name: "пустое тело", method: "POST", path: "/v1/accounts", status: 400, code: "invalid_request"},
 		{name: "незнакомое поле", method: "POST", path: "/v1/accounts", body: `{"owner":"x"}`, status: 400, code: "invalid_request"},
+		{name: "поле в другом регистре", method: "POST", path: "/v1/accounts",
+			body: `{"Owner_Ref":"client-1","currency":"KZT"}`, status: 400, code: "invalid_request"},
+		{name: "поле повторяется", method: "POST", path: "/v1/accounts",
+			body: `{"owner_ref":"client-1","currency":"KZT","currency":"USD"}`, status: 400, code: "invalid_request"},
+		{name: "битый UTF-8", method: "POST", path: "/v1/accounts",
+			body: "{\"owner_ref\":\"client\xff\",\"currency\":\"KZT\"}", status: 400, code: "invalid_request"},
 		{name: "два объекта", method: "POST", path: "/v1/accounts", body: body + body, status: 400, code: "invalid_request"},
 		{name: "слишком большое тело", method: "POST", path: "/v1/accounts",
 			body: `{"owner_ref":"` + strings.Repeat("x", 70_000) + `"}`, status: 400, code: "invalid_request"},
@@ -224,6 +230,29 @@ func TestPanicBecomesInternalError(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "handler panicked") {
 		t.Errorf("panic is not logged: %s", logs.String())
+	}
+}
+
+func TestClientThatLeftIsNotAFailure(t *testing.T) {
+	t.Parallel()
+
+	ctx, leave := context.WithCancel(t.Context())
+	stub := succeed()
+	stub.get = func(ctx context.Context, _ uuid.UUID) (domain.Account, error) {
+		leave()
+		<-ctx.Done()
+		return domain.Account{}, ctx.Err()
+	}
+	var logs bytes.Buffer
+	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/accounts/"+account.ID.String(), nil)
+	w := httptest.NewRecorder()
+	handler(stub, &logs).ServeHTTP(w, r)
+
+	if w.Body.Len() != 0 {
+		t.Errorf("body = %s, want nothing", w.Body)
+	}
+	if !strings.Contains(logs.String(), `"status":499`) || strings.Contains(logs.String(), `"level":"ERROR"`) {
+		t.Errorf("logs = %s, want status 499 without errors", logs.String())
 	}
 }
 

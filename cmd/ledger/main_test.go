@@ -11,15 +11,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/tenzy19/ledger/internal/domain"
 	"github.com/tenzy19/ledger/internal/postgres/pgtest"
 )
 
-// Весь путь: миграции, запуск, открытие счёта по HTTP и остановка.
+const newAccount = `{"owner_ref":"client-1","currency":"KZT"}`
+
+// Весь путь: миграции, запуск, открытие счёта по HTTP и остановка посреди запроса.
 func TestServiceEndToEnd(t *testing.T) {
-	url := pgtest.Start(t)
+	dbURL := pgtest.Start(t)
 	addr := freeAddr(t)
-	env := map[string]string{"DATABASE_URL": url, "HTTP_ADDR": addr}
+	base := "http://" + addr
+	env := map[string]string{"DATABASE_URL": dbURL, "HTTP_ADDR": addr}
 	getenv := func(name string) string { return env[name] }
 	logger := newLogger(io.Discard)
 
@@ -30,26 +35,73 @@ func TestServiceEndToEnd(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- run(ctx, logger, nil, getenv) }()
-	waitReady(t, "http://"+addr+"/readyz")
+	eventually(t, "service is ready", func() bool {
+		status, _, _, err := call(t.Context(), http.MethodGet, base+"/readyz", "")
+		return err == nil && status == http.StatusOK
+	})
 
-	var opened struct {
-		ID   string `json:"id"`
+	status, header, created, err := call(t.Context(), http.MethodPost, base+"/v1/accounts", newAccount)
+	if err != nil || status != http.StatusCreated {
+		t.Fatalf("open: status = %d, error = %v, body %s", status, err, created)
+	}
+	var account struct {
 		IBAN string `json:"iban"`
 	}
-	location := call(t, http.MethodPost, "http://"+addr+"/v1/accounts",
-		`{"owner_ref":"client-1","currency":"KZT"}`, http.StatusCreated, &opened)
-	if _, err := domain.ParseIBAN(opened.IBAN); err != nil {
-		t.Errorf("IBAN %q: %v", opened.IBAN, err)
+	if err := json.Unmarshal(created, &account); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := domain.ParseIBAN(account.IBAN); err != nil {
+		t.Errorf("IBAN %q: %v", account.IBAN, err)
 	}
 
-	read := opened
-	read.ID, read.IBAN = "", ""
-	call(t, http.MethodGet, "http://"+addr+location, "", http.StatusOK, &read)
-	if read != opened {
-		t.Errorf("read = %+v, opened = %+v", read, opened)
+	status, _, read, err := call(t.Context(), http.MethodGet, base+header.Get("Location"), "")
+	if err != nil || status != http.StatusOK || string(read) != string(created) {
+		t.Errorf("read: status = %d, error = %v\nread    = %s\ncreated = %s", status, err, read, created)
 	}
+
+	// Запрос ждёт блокировку в базе, и в это время сервис просят остановиться.
+	locker, err := pgx.Connect(t.Context(), dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = locker.Close(context.WithoutCancel(t.Context())) }()
+	if _, err := locker.Exec(t.Context(), `BEGIN; LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	inFlight := make(chan int, 1)
+	go func() {
+		status, _, _, err := call(t.Context(), http.MethodPost, base+"/v1/accounts", newAccount)
+		if err != nil {
+			t.Errorf("request in flight: %v", err)
+		}
+		inFlight <- status
+	}()
+	eventually(t, "request waits for the lock", func() bool {
+		var waiting bool
+		err := locker.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted)`).Scan(&waiting)
+		return err == nil && waiting
+	})
 
 	stop()
+	eventually(t, "port is closed", func() bool {
+		conn, err := new(net.Dialer).DialContext(t.Context(), "tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err != nil
+	})
+	select {
+	case err := <-stopped:
+		t.Fatalf("service stopped before the request finished: %v", err)
+	default:
+	}
+	if _, err := locker.Exec(t.Context(), `COMMIT`); err != nil {
+		t.Fatal(err)
+	}
+
+	if status := <-inFlight; status != http.StatusCreated {
+		t.Errorf("request in flight: status = %d, want 201", status)
+	}
 	select {
 	case err := <-stopped:
 		if err != nil {
@@ -90,47 +142,26 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
-func waitReady(t *testing.T, url string) {
+func eventually(t *testing.T, what string, done func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return
-			}
-		}
+	for deadline := time.Now().Add(4 * time.Second); !done(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("service is not ready: %v", err)
+			t.Fatalf("waited too long: %s", what)
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
-func call(t *testing.T, method, url, body string, status int, into any) (location string) {
-	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, url, strings.NewReader(body))
+func call(ctx context.Context, method, url, body string) (status int, header http.Header, response []byte, err error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
 	if err != nil {
-		t.Fatal(err)
+		return 0, nil, nil, err
 	}
 	req.Header.Set("X-Client-Id", "test")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		return 0, nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != status {
-		b, _ := io.ReadAll(resp.Body)
-		t.Fatalf("%s %s: status = %d, body %s", method, url, resp.StatusCode, b)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(into); err != nil {
-		t.Fatal(err)
-	}
-	return resp.Header.Get("Location")
+	response, err = io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, response, err
 }

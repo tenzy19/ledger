@@ -1,9 +1,7 @@
 package httpapi
 
 import (
-	"encoding/json"
-	"errors"
-	"io"
+	"encoding/json/v2"
 	"net/http"
 	"time"
 	"uuid"
@@ -93,16 +91,15 @@ func requireClient(r *http.Request) error {
 	return nil
 }
 
-// decode читает из тела ровно один объект без незнакомых полей: опечатка в имени
-// поля в денежном API не должна молча превращаться в пустое значение.
+// decode читает из тела ровно один объект и не прощает неоднозначности: опечатка
+// в имени поля или вторая сумма в денежном API не должны пройти молча.
+//
+// Прежний encoding/json не подходит: из повторённых полей он берёт последнее, не
+// различает регистр в именах и заменяет битый UTF-8. Вторая версия всё это отклоняет.
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return invalidRequest("body must be a JSON object with known fields, at most 64 KB")
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return invalidRequest("body must contain a single JSON object")
+	body := http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := json.UnmarshalRead(body, v, json.RejectUnknownMembers(true)); err != nil {
+		return invalidRequest("body must be a single JSON object with known, unique fields, at most 64 KB")
 	}
 	return nil
 }
@@ -112,5 +109,5 @@ func writeJSON(w http.ResponseWriter, status int, contentType string, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	// Ошибка записи означает, что клиент уже ушёл. Делать с ней нечего.
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.MarshalWrite(w, v)
 }
