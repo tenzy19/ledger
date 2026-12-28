@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make build
+      # Интеграционные тесты поднимают PostgreSQL в Docker, он есть на раннере.
+      - run: make test
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16.0
+
+  vuln:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make vuln
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: make up
+      - name: Открыть счёт и прочитать его
+        run: |
+          curl --fail --silent --show-error localhost:8080/readyz
+          curl --fail --silent --show-error -D headers.txt \
+            -H 'X-Client-Id: ci' -d '{"owner_ref":"ci","currency":"KZT"}' localhost:8080/v1/accounts
+          location=$(tr -d '\r' < headers.txt | sed -n 's/^Location: //p')
+          curl --fail --silent --show-error "localhost:8080$location"
+      - name: Остановить по сигналу
+        run: |
+          docker compose stop api
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$(docker compose ps --all --quiet api)")" = 0
+          docker inspect --format '{{.Config.User}}' ledger | grep '^65532'
+      - if: always()
+        run: docker compose logs
