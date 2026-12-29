@@ -82,6 +82,13 @@ type Posting struct {
 // должны быть прочитаны под блокировкой, иначе остатки успеют устареть. today —
 // текущий день в поясе банка.
 func NewPosting(kind TransactionKind, from, to Account, amount Money, description string, today Date) (Posting, error) {
+	if from.ID == to.ID {
+		return Posting{}, fmt.Errorf("%w: %s", ErrSameAccount, from.ID)
+	}
+	// Отрицательная сумма развернула бы перевод: деньги списались бы у получателя.
+	if _, err := NewAmount(amount.Minor, amount.Currency); err != nil {
+		return Posting{}, err
+	}
 	for _, account := range []Account{from, to} {
 		if account.Status != StatusActive {
 			return Posting{}, fmt.Errorf("%w: %s is %s", ErrAccountNotActive, account.ID, account.Status)
@@ -102,8 +109,9 @@ func NewPosting(kind TransactionKind, from, to Account, amount Money, descriptio
 		return Posting{}, fmt.Errorf("%w: %s", ErrInsufficientFunds, from.ID)
 	}
 
-	// У экземпляров сервиса часы немного расходятся. Около полуночи более поздняя
-	// запись могла бы получить вчерашний день, и выписка перестала бы сходиться.
+	// Часы могут отступить назад: их подправили или базу переключили на другой
+	// сервер. Около полуночи более поздняя запись получила бы вчерашний день, и
+	// выписка перестала бы сходиться.
 	day := today
 	for _, account := range []Account{from, to} {
 		if day.Before(account.LastBookingDate) {

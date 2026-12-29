@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"time"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
@@ -40,23 +41,31 @@ func (t tx) SystemAccountID(ctx context.Context, currency domain.Currency) (uuid
 
 // LockAccounts блокирует счета по возрастанию id. Общий порядок не даёт встречным
 // переводам взять по одному счёту и вечно ждать второй.
-func (t tx) LockAccounts(ctx context.Context, ids ...uuid.UUID) ([]domain.Account, error) {
+func (t tx) LockAccounts(ctx context.Context, ids ...uuid.UUID) ([]domain.Account, time.Time, error) {
 	keys := make([][16]byte, len(ids))
 	for i, id := range ids {
 		keys[i] = id
 	}
+	var (
+		batch  pgx.Batch
+		locked []domain.Account
+		now    time.Time
+	)
 	// После ожидания PostgreSQL сам перечитывает строку, поэтому баланс здесь
 	// всегда последний подтверждённый.
-	rows, err := t.Query(ctx,
-		`SELECT `+accountColumns+` FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE`, keys)
-	if err != nil {
-		return nil, err
-	}
-	locked, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Account, error) {
-		return scanAccount(row)
-	})
-	if err != nil {
-		return nil, err
+	batch.Queue(`SELECT `+accountColumns+` FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE`, keys).
+		Query(func(rows pgx.Rows) (err error) {
+			locked, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Account, error) {
+				return scanAccount(row)
+			})
+			return err
+		})
+	// Второй запрос начнётся, только когда первый дождётся блокировки. now() не
+	// подходит: это время начала транзакции. Колонкой в первом запросе время тоже
+	// не взять: колонки вычисляются до ожидания.
+	batch.Queue(`SELECT clock_timestamp()`).QueryRow(func(row pgx.Row) error { return row.Scan(&now) })
+	if err := t.SendBatch(ctx, &batch).Close(); err != nil {
+		return nil, time.Time{}, err
 	}
 
 	byID := make(map[uuid.UUID]domain.Account, len(locked))
@@ -67,11 +76,11 @@ func (t tx) LockAccounts(ctx context.Context, ids ...uuid.UUID) ([]domain.Accoun
 	for i, id := range ids {
 		account, ok := byID[id]
 		if !ok {
-			return nil, fmt.Errorf("%w: %s", domain.ErrAccountNotFound, id)
+			return nil, time.Time{}, fmt.Errorf("%w: %s", domain.ErrAccountNotFound, id)
 		}
 		accounts[i] = account
 	}
-	return accounts, nil
+	return accounts, now, nil
 }
 
 // Post записывает проводку. Баланс и запись меняются одной командой, поэтому

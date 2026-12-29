@@ -12,17 +12,6 @@ import (
 // bankZone — пояс, в котором банк считает операционные дни.
 const bankZone = "Asia/Almaty"
 
-// Clock сообщает текущее время. Тесты подменяют его, чтобы проверить полночь.
-type Clock interface {
-	Now() time.Time
-}
-
-// SystemClock — часы машины, на которой работает сервис.
-type SystemClock struct{}
-
-// Now возвращает текущее время.
-func (SystemClock) Now() time.Time { return time.Now() }
-
 // Transactor выполняет работу в одной транзакции базы. Ошибка fn откатывает всё,
 // а nil от InTx значит, что база подтвердила COMMIT.
 type Transactor interface {
@@ -35,7 +24,8 @@ type Tx interface {
 	SystemAccountID(ctx context.Context, currency domain.Currency) (uuid.UUID, error)
 	// LockAccounts блокирует разные счета до конца транзакции и возвращает их в том
 	// порядке, в каком просили. Если какого-то нет, это domain.ErrAccountNotFound.
-	LockAccounts(ctx context.Context, ids ...uuid.UUID) ([]domain.Account, error)
+	// Время — по часам базы, сразу после того, как блокировка получена.
+	LockAccounts(ctx context.Context, ids ...uuid.UUID) ([]domain.Account, time.Time, error)
 	// Post записывает проводку и меняет балансы заблокированных счетов.
 	Post(ctx context.Context, posting domain.Posting) (uuid.UUID, error)
 }
@@ -43,17 +33,16 @@ type Tx interface {
 // Payments пополняет счета и переводит деньги между ними.
 type Payments struct {
 	store Transactor
-	clock Clock
 	zone  *time.Location
 }
 
 // NewPayments создаёт сценарии поверх хранилища.
-func NewPayments(store Transactor, clock Clock) (*Payments, error) {
+func NewPayments(store Transactor) (*Payments, error) {
 	zone, err := time.LoadLocation(bankZone)
 	if err != nil {
 		return nil, fmt.Errorf("load bank time zone: %w", err)
 	}
-	return &Payments{store: store, clock: clock, zone: zone}, nil
+	return &Payments{store: store, zone: zone}, nil
 }
 
 // Deposit — запрос на пополнение.
@@ -142,7 +131,7 @@ func (p *Payments) inTx(ctx context.Context, fn func(Tx) (Receipt, error)) (Rece
 func (p *Payments) move(
 	ctx context.Context, tx Tx, kind domain.TransactionKind, fromID, toID uuid.UUID, amount domain.Money, description string,
 ) (Receipt, error) {
-	accounts, err := tx.LockAccounts(ctx, fromID, toID)
+	accounts, now, err := tx.LockAccounts(ctx, fromID, toID)
 	if err != nil {
 		return Receipt{}, fmt.Errorf("lock accounts: %w", err)
 	}
@@ -155,9 +144,11 @@ func (p *Payments) move(
 		return Receipt{}, fmt.Errorf("%w: system accounts are not available", domain.ErrAccountNotFound)
 	}
 
-	// День определяем только сейчас, под блокировкой: перевод, который прождал её
-	// через полночь, иначе записался бы вчерашним днём позже сегодняшних.
-	today := domain.DateOf(p.clock.Now().In(p.zone))
+	// День берём по времени, которое база назвала уже под блокировкой: перевод,
+	// прождавший её через полночь, иначе записался бы вчерашним днём позже
+	// сегодняшних. Свои часы не подходят: если они уйдут вперёд у одного экземпляра,
+	// неверный день через счёт банка получат пополнения всех клиентов.
+	today := domain.DateOf(now.In(p.zone))
 	posting, err := domain.NewPosting(kind, from, to, amount, description, today)
 	if err != nil {
 		return Receipt{}, err

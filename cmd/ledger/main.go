@@ -63,7 +63,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string, getenv func(st
 	}
 
 	store := postgres.NewStore(pool)
-	payments, err := app.NewPayments(store, app.SystemClock{})
+	payments, err := app.NewPayments(store)
 	if err != nil {
 		return err
 	}

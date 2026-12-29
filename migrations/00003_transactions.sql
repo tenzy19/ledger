@@ -88,6 +88,17 @@ CREATE TRIGGER transactions_append_only
     FOR EACH STATEMENT EXECUTE FUNCTION forbid_change();
 
 -- +goose Down
+-- Откат стёр бы историю денег, а балансы остались бы прежними. Поэтому он разрешён,
+-- только пока проводок нет.
+-- +goose StatementBegin
+DO $$
+BEGIN
+    LOCK TABLE transactions IN ACCESS EXCLUSIVE MODE;
+    IF EXISTS (SELECT 1 FROM transactions) THEN
+        RAISE EXCEPTION 'transactions is not empty, rolling back would erase the history of money';
+    END IF;
+END $$;
+-- +goose StatementEnd
 DROP TABLE entries;
 DROP TABLE transactions;
 DROP FUNCTION forbid_change();

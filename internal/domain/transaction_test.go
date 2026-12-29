@@ -48,7 +48,7 @@ func TestNewPosting(t *testing.T) {
 func TestNewPostingRefuses(t *testing.T) {
 	t.Parallel()
 
-	rich, empty := clientAccount(1000, 0), clientAccount(0, 0)
+	rich, rich2, empty := clientAccount(1000, 0), clientAccount(1000, 0), clientAccount(0, 0)
 	with := func(a domain.Account, change func(*domain.Account)) domain.Account {
 		change(&a)
 		return a
@@ -62,6 +62,10 @@ func TestNewPostingRefuses(t *testing.T) {
 		amount   domain.Money
 		want     error
 	}{
+		{name: "нулевая сумма", from: rich, to: empty, amount: kzt(0), want: domain.ErrInvalidAmount},
+		{name: "отрицательная сумма забрала бы деньги у получателя", from: rich, to: rich2, amount: kzt(-1), want: domain.ErrInvalidAmount},
+		{name: "сумма выше предела", from: clientAccount(math.MaxInt64, 0), to: empty, amount: kzt(domain.MaxAmount + 1), want: domain.ErrInvalidAmount},
+		{name: "перевод самому себе", from: rich, to: rich, amount: kzt(1), want: domain.ErrSameAccount},
 		{name: "не хватает одного тиына", from: rich, to: empty, amount: kzt(1001), want: domain.ErrInsufficientFunds},
 		{name: "остальное заморожено", from: clientAccount(1000, 300), to: empty, amount: kzt(701), want: domain.ErrInsufficientFunds},
 		{name: "отправитель заблокирован", to: empty, amount: kzt(1), want: domain.ErrAccountNotActive,
@@ -127,21 +131,22 @@ func FuzzNewPosting(f *testing.F) {
 	f.Add(int64(1000), int64(300), int64(50), int64(700))
 	f.Add(int64(1000), int64(300), int64(50), int64(701))
 	f.Add(int64(math.MaxInt64), int64(0), int64(math.MaxInt64), int64(1))
+	f.Add(int64(1000), int64(0), int64(1000), int64(-1))
 	f.Fuzz(func(t *testing.T, fromBalance, held, toBalance, minor int64) {
 		if held < 0 || fromBalance < held || toBalance < 0 {
 			t.Skip("such accounts are forbidden by the database")
 		}
-		amount, err := domain.NewAmount(minor, domain.KZT)
-		if err != nil {
-			return
-		}
-		p, err := transfer(clientAccount(fromBalance, held), clientAccount(toBalance, 0), amount)
+		allowed := minor > 0 && minor <= domain.MaxAmount
+		p, err := transfer(clientAccount(fromBalance, held), clientAccount(toBalance, 0), kzt(minor))
 		if err != nil {
 			enough := fromBalance-held >= minor
-			if enough && !errors.Is(err, domain.ErrOverflow) {
+			if allowed && enough && !errors.Is(err, domain.ErrOverflow) {
 				t.Fatalf("refused with enough money: %v", err)
 			}
 			return
+		}
+		if !allowed {
+			t.Fatalf("amount %d was accepted", minor)
 		}
 		if p.From.Amount.Minor+p.To.Amount.Minor != 0 {
 			t.Fatalf("entries do not cancel out: %+v", p)

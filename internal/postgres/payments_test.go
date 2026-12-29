@@ -13,29 +13,58 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
 
 	"github.com/tenzy19/ledger/internal/app"
 	"github.com/tenzy19/ledger/internal/domain"
 	"github.com/tenzy19/ledger/internal/postgres"
 	"github.com/tenzy19/ledger/internal/postgres/pgtest"
+	"github.com/tenzy19/ledger/migrations"
 )
 
-// Последняя секунда 17 января 2027 года в Алматы.
-var beforeMidnight = time.Date(2027, 1, 17, 18, 59, 59, 0, time.UTC)
+// Полночь 18 января 2027 года в Алматы.
+var midnight = time.Date(2027, 1, 17, 19, 0, 0, 0, time.UTC)
 
-// manualClock стоит, пока тест его не переведёт.
-type manualClock struct{ now atomic.Int64 }
+// timeMachine — хранилище, которому кажется, что часы базы переведены. Идут они как
+// обычно, поэтому видно, в какой момент на них посмотрели.
+type timeMachine struct {
+	*postgres.Store
+	pool  *pgxpool.Pool
+	shift time.Duration
+}
 
-func (c *manualClock) Now() time.Time   { return time.Unix(c.now.Load(), 0) }
-func (c *manualClock) set(at time.Time) { c.now.Store(at.Unix()) }
+// set переводит часы: сейчас at. Отсчёт от времени базы, а не теста: в Docker они
+// расходятся.
+func (m *timeMachine) set(t *testing.T, at time.Time) {
+	t.Helper()
+	var now time.Time
+	if err := m.pool.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	m.shift = at.Sub(now)
+}
+
+func (m *timeMachine) InTx(ctx context.Context, fn func(app.Tx) error) error {
+	return m.Store.InTx(ctx, func(tx app.Tx) error { return fn(shiftedTx{tx, m.shift}) })
+}
+
+type shiftedTx struct {
+	app.Tx
+	shift time.Duration
+}
+
+func (t shiftedTx) LockAccounts(ctx context.Context, ids ...uuid.UUID) ([]domain.Account, time.Time, error) {
+	accounts, now, err := t.Tx.LockAccounts(ctx, ids...)
+	return accounts, now.Add(t.shift), err
+}
 
 // books — сервис на настоящей базе и всё, что нужно тестам, чтобы его проверить.
 type books struct {
 	*app.Payments
 	accounts *app.Accounts
-	store    *postgres.Store
+	store    *timeMachine
 	pool     *pgxpool.Pool
-	clock    *manualClock
 }
 
 // Все проверки идут на одном контейнере и по очереди. После каждой учёт обязан
@@ -45,13 +74,12 @@ func TestPayments(t *testing.T) {
 
 	pool := open(t, pgtest.Start(t)+"&pool_max_conns=32")
 	migrate(t, pool)
-	store := postgres.NewStore(pool)
-	clock := &manualClock{}
-	payments, err := app.NewPayments(store, clock)
+	store := &timeMachine{Store: postgres.NewStore(pool), pool: pool}
+	payments, err := app.NewPayments(store)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &books{Payments: payments, accounts: app.NewAccounts(store), store: store, pool: pool, clock: clock}
+	b := &books{Payments: payments, accounts: app.NewAccounts(store), store: store, pool: pool}
 
 	for _, tt := range []struct {
 		name string
@@ -63,14 +91,15 @@ func TestPayments(t *testing.T) {
 		{"ошибка после проводки откатывает её", testRollback},
 		{"1000 параллельных переводов между 10 счетами", testParallelTransfers},
 		{"50 параллельных списаний: проходит ровно 10", testParallelWithdrawals},
-		{"встречные переводы не блокируют друг друга", testOppositeTransfers},
+		{"встречные переводы не попадают во взаимную блокировку", testOppositeTransfers},
 		{"взаимную блокировку предлагаем повторить", testDeadlock},
 		{"день определяется после блокировки", testDayAfterLock},
 		{"день счёта не идёт назад", testDayNeverGoesBack},
 		{"база сама не даёт испортить проводки", testDatabaseGuards},
+		{"откат миграции не стирает проводки", testMigrationKeepsMoney},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			clock.set(beforeMidnight)
+			store.set(t, midnight.Add(-12*time.Hour))
 			tt.run(t, b)
 			b.check(t)
 		})
@@ -214,12 +243,12 @@ func testRollback(t *testing.T, b *books) {
 	// Вторая проводка по тем же прочитанным остаткам означала бы, что в коде забыли
 	// блокировку. Такая запись не должна пройти.
 	err = b.store.InTx(t.Context(), func(tx app.Tx) error {
-		accounts, err := tx.LockAccounts(t.Context(), alice, bob)
+		accounts, now, err := tx.LockAccounts(t.Context(), alice, bob)
 		if err != nil {
 			return err
 		}
 		amount := domain.Money{Minor: 100, Currency: domain.KZT}
-		stale, err := domain.NewPosting(domain.TransactionTransfer, accounts[0], accounts[1], amount, "", domain.DateOf(beforeMidnight))
+		stale, err := domain.NewPosting(domain.TransactionTransfer, accounts[0], accounts[1], amount, "", domain.DateOf(now))
 		if err != nil {
 			return err
 		}
@@ -332,13 +361,13 @@ func testDeadlock(t *testing.T, b *books) {
 	for _, order := range [][2]uuid.UUID{{alice, bob}, {bob, alice}} {
 		wg.Go(func() {
 			results <- b.store.InTx(t.Context(), func(tx app.Tx) error {
-				_, err := tx.LockAccounts(t.Context(), order[0])
+				_, _, err := tx.LockAccounts(t.Context(), order[0])
 				holding.Done()
 				if err != nil {
 					return err
 				}
 				holding.Wait()
-				_, err = tx.LockAccounts(t.Context(), order[1])
+				_, _, err = tx.LockAccounts(t.Context(), order[1])
 				return err
 			})
 		})
@@ -373,13 +402,14 @@ func testDayAfterLock(t *testing.T, b *books) {
 		err     error
 	}
 	done := make(chan result, 1)
+	b.store.set(t, midnight.Add(-time.Second))
 	go func() {
 		receipt, err := b.Transfer(t.Context(), app.Transfer{From: alice, To: bob, Amount: 1, Currency: "KZT"})
 		done <- result{receipt, err}
 	}()
 	b.waitForLock(t)
 
-	b.clock.set(beforeMidnight.Add(2 * time.Second))
+	time.Sleep(1100 * time.Millisecond) // полночь наступает, пока перевод ждёт
 	if err := locker.Commit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +418,7 @@ func testDayAfterLock(t *testing.T, b *books) {
 	}
 }
 
-// Один экземпляр сервиса уже перешёл на новый день, а часы второго отстают.
+// Новый день уже начался, и тут часы базы отступили назад.
 func testDayNeverGoesBack(t *testing.T, b *books) {
 	alice, bob := b.open(t, "KZT", 1_000), b.open(t, "KZT", 1_000)
 	pay := func(from, to uuid.UUID) string {
@@ -400,13 +430,13 @@ func testDayNeverGoesBack(t *testing.T, b *books) {
 		return receipt.BookingDate.String()
 	}
 
-	b.clock.set(beforeMidnight.Add(time.Second))
+	b.store.set(t, midnight.Add(time.Hour))
 	if got := pay(alice, bob); got != "2027-01-18" {
 		t.Errorf("first transfer = %s", got)
 	}
-	b.clock.set(beforeMidnight)
+	b.store.set(t, midnight.Add(-time.Hour))
 	if got := pay(bob, alice); got != "2027-01-18" {
-		t.Errorf("transfer by the slow clock = %s, want 2027-01-18", got)
+		t.Errorf("transfer after the clock went back = %s, want 2027-01-18", got)
 	}
 }
 
@@ -470,6 +500,23 @@ func testDatabaseGuards(t *testing.T, b *books) {
 	}
 }
 
+// Откат удалил бы записи, а балансы оставил, и учёт перестал бы сходиться.
+func testMigrationKeepsMoney(t *testing.T, b *books) {
+	before := b.transactions(t)
+	db := stdlib.OpenDBFromPool(b.pool)
+	defer func() { _ = db.Close() }()
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.DownTo(t.Context(), 2); err == nil {
+		t.Error("the migration was rolled back together with the money")
+	}
+	if got := b.transactions(t); got != before {
+		t.Errorf("transactions = %d, want %d", got, before)
+	}
+}
+
 // check проверяет правила учёта по всей базе.
 func (b *books) check(t *testing.T) {
 	t.Helper()
@@ -509,12 +556,12 @@ func (b *books) open(t *testing.T, currency string, funds int64) uuid.UUID {
 
 // post переводит деньги внутри чужой транзакции.
 func (b *books) post(ctx context.Context, tx app.Tx, from, to uuid.UUID, minor int64) error {
-	accounts, err := tx.LockAccounts(ctx, from, to)
+	accounts, now, err := tx.LockAccounts(ctx, from, to)
 	if err != nil {
 		return err
 	}
 	amount := domain.Money{Minor: minor, Currency: accounts[0].Currency()}
-	posting, err := domain.NewPosting(domain.TransactionTransfer, accounts[0], accounts[1], amount, "", domain.DateOf(b.clock.Now()))
+	posting, err := domain.NewPosting(domain.TransactionTransfer, accounts[0], accounts[1], amount, "", domain.DateOf(now))
 	if err != nil {
 		return err
 	}

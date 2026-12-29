@@ -34,29 +34,24 @@ func (f *fakeBooks) SystemAccountID(context.Context, domain.Currency) (uuid.UUID
 	return f.bank, nil
 }
 
-func (f *fakeBooks) LockAccounts(_ context.Context, ids ...uuid.UUID) ([]domain.Account, error) {
+// LockAccounts отвечает, что по часам базы в Алматы только что наступило 18 января.
+func (f *fakeBooks) LockAccounts(_ context.Context, ids ...uuid.UUID) ([]domain.Account, time.Time, error) {
 	f.steps = append(f.steps, "lock")
 	accounts := make([]domain.Account, len(ids))
 	for i, id := range ids {
 		account, ok := f.accounts[id]
 		if !ok {
-			return nil, domain.ErrAccountNotFound
+			return nil, time.Time{}, domain.ErrAccountNotFound
 		}
 		accounts[i] = account
 	}
-	return accounts, nil
+	return accounts, time.Date(2027, 1, 17, 19, 0, 0, 0, time.UTC), nil
 }
 
 func (f *fakeBooks) Post(_ context.Context, p domain.Posting) (uuid.UUID, error) {
 	f.steps = append(f.steps, "post")
 	f.posted = append(f.posted, p)
 	return uuid.NewV7(), nil
-}
-
-// Now — часы: в шагах видно, когда сценарий на них посмотрел.
-func (f *fakeBooks) Now() time.Time {
-	f.steps = append(f.steps, "clock")
-	return time.Date(2027, 1, 17, 19, 0, 0, 0, time.UTC) // полночь 18 января в Алматы
 }
 
 type fixture struct {
@@ -80,7 +75,7 @@ func newFixture(t *testing.T) fixture {
 		bank:     bank.ID,
 		accounts: map[uuid.UUID]domain.Account{alice.ID: alice, bob.ID: bob, bank.ID: bank},
 	}
-	payments, err := app.NewPayments(books, books)
+	payments, err := app.NewPayments(books)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +94,7 @@ func newFixture(t *testing.T) fixture {
 	}
 }
 
-func TestTransferLooksAtTheClockUnderTheLock(t *testing.T) {
+func TestTransferUsesTheDayOfTheLock(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
@@ -108,8 +103,8 @@ func TestTransferLooksAtTheClockUnderTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := strings.Join(f.books.steps, " "); got != "begin lock clock post" {
-		t.Errorf("steps = %q, the day must be chosen after the lock", got)
+	if got := strings.Join(f.books.steps, " "); got != "begin lock post" {
+		t.Errorf("steps = %q", got)
 	}
 	if receipt.BookingDate.String() != "2027-01-18" || receipt.FromBalanceAfter.Minor != 600 {
 		t.Errorf("receipt = %+v", receipt)
