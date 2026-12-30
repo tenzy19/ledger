@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -31,12 +32,12 @@ var account = domain.Account{
 
 // stubAccounts отвечает тем, что задал тест.
 type stubAccounts struct {
-	open func(ctx context.Context, owner, currency string) (domain.Account, error)
+	open func(key app.RequestKey, owner, currency string) (domain.Account, bool, error)
 	get  func(ctx context.Context, id uuid.UUID) (domain.Account, error)
 }
 
-func (s stubAccounts) Open(ctx context.Context, owner, currency string) (domain.Account, error) {
-	return s.open(ctx, owner, currency)
+func (s stubAccounts) Open(_ context.Context, key app.RequestKey, owner, currency string) (domain.Account, bool, error) {
+	return s.open(key, owner, currency)
 }
 
 func (s stubAccounts) Get(ctx context.Context, id uuid.UUID) (domain.Account, error) {
@@ -45,15 +46,17 @@ func (s stubAccounts) Get(ctx context.Context, id uuid.UUID) (domain.Account, er
 
 func succeed() stubAccounts {
 	return stubAccounts{
-		open: func(context.Context, string, string) (domain.Account, error) { return account, nil },
+		open: func(app.RequestKey, string, string) (domain.Account, bool, error) { return account, false, nil },
 		get:  func(context.Context, uuid.UUID) (domain.Account, error) { return account, nil },
 	}
 }
 
 func fail(err error) stubAccounts {
 	return stubAccounts{
-		open: func(context.Context, string, string) (domain.Account, error) { return domain.Account{}, err },
-		get:  func(context.Context, uuid.UUID) (domain.Account, error) { return domain.Account{}, err },
+		open: func(app.RequestKey, string, string) (domain.Account, bool, error) {
+			return domain.Account{}, false, err
+		},
+		get: func(context.Context, uuid.UUID) (domain.Account, error) { return domain.Account{}, err },
 	}
 }
 
@@ -65,10 +68,14 @@ func handler(accounts httpapi.Accounts, logs *bytes.Buffer) http.Handler {
 	return httpapi.NewHandler(accounts, nil, httpapi.NewHealth(nil, logger), logger, time.Second)
 }
 
+// sentKey — под каким ключом request присылает запросы.
+var sentKey = app.RequestKey{ClientID: "test", Key: "key-1"}
+
 func request(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
-	r.Header.Set("X-Client-Id", "test")
+	r.Header.Set("X-Client-Id", sentKey.ClientID)
+	r.Header.Set("Idempotency-Key", sentKey.Key)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
@@ -86,11 +93,12 @@ func decodeBody(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 func TestOpenAccount(t *testing.T) {
 	t.Parallel()
 
+	var key app.RequestKey
 	var owner, currency string
 	stub := succeed()
-	stub.open = func(_ context.Context, o, c string) (domain.Account, error) {
-		owner, currency = o, c
-		return account, nil
+	stub.open = func(k app.RequestKey, o, c string) (domain.Account, bool, error) {
+		key, owner, currency = k, o, c
+		return account, false, nil
 	}
 	var logs bytes.Buffer
 	w := request(t, handler(stub, &logs), http.MethodPost, "/v1/accounts", `{"owner_ref":"client-1","currency":"KZT"}`)
@@ -98,8 +106,8 @@ func TestOpenAccount(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("status = %d, body %s", w.Code, w.Body)
 	}
-	if owner != "client-1" || currency != "KZT" {
-		t.Errorf("Open(%q, %q)", owner, currency)
+	if key != sentKey || owner != "client-1" || currency != "KZT" {
+		t.Errorf("Open(%+v, %q, %q)", key, owner, currency)
 	}
 	if got, want := w.Header().Get("Location"), "/v1/accounts/"+account.ID.String(); got != want {
 		t.Errorf("Location = %q, want %q", got, want)
@@ -201,18 +209,75 @@ func TestErrors(t *testing.T) {
 	}
 }
 
-func TestClientIDIsRequiredForChanges(t *testing.T) {
+func TestHeadersAreRequiredForChanges(t *testing.T) {
 	t.Parallel()
 
-	for name, id := range map[string]string{"нет заголовка": "", "слишком длинный": strings.Repeat("x", 101)} {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/accounts",
-			strings.NewReader(`{"owner_ref":"client-1","currency":"KZT"}`))
-		r.Header.Set("X-Client-Id", id)
-		w := httptest.NewRecorder()
-		handler(fail(errors.New("must not be called")), nil).ServeHTTP(w, r)
+	changes := map[string]string{
+		"/v1/accounts":  `{"owner_ref":"client-1","currency":"KZT"}`,
+		"/v1/deposits":  goodDeposit,
+		"/v1/transfers": goodTransfer,
+	}
+	for _, tt := range []struct {
+		name          string
+		clients, keys []string
+		code          string
+	}{
+		{name: "нет клиента", keys: []string{"k"}, code: "invalid_request"},
+		{name: "пустой клиент", clients: []string{""}, keys: []string{"k"}, code: "invalid_request"},
+		{name: "длинный клиент", clients: []string{strings.Repeat("x", 101)}, keys: []string{"k"}, code: "invalid_request"},
+		{name: "два клиента", clients: []string{"a", "b"}, keys: []string{"k"}, code: "invalid_request"},
+		{name: "нет ключа", clients: []string{"a"}, code: "idempotency_key_required"},
+		{name: "пустой ключ", clients: []string{"a"}, keys: []string{""}, code: "idempotency_key_required"},
+		{name: "длинный ключ", clients: []string{"a"}, keys: []string{strings.Repeat("k", 256)}, code: "invalid_request"},
+		{name: "ключ не в ASCII", clients: []string{"a"}, keys: []string{"k\xff"}, code: "invalid_request"},
+		{name: "два ключа", clients: []string{"a"}, keys: []string{"k", "l"}, code: "invalid_request"},
+	} {
+		for path, body := range changes {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
+			r.Header["X-Client-Id"] = tt.clients
+			r.Header["Idempotency-Key"] = tt.keys
+			w := httptest.NewRecorder()
+			payments := &stubPayments{}
+			accounts := fail(errors.New("must not be called"))
+			logger := slog.New(slog.DiscardHandler)
+			httpapi.NewHandler(accounts, payments, httpapi.NewHealth(nil, logger), logger, time.Second).ServeHTTP(w, r)
 
-		if w.Code != http.StatusBadRequest {
-			t.Errorf("%s: status = %d", name, w.Code)
+			if w.Code != http.StatusBadRequest || decodeBody(t, w)["code"] != tt.code {
+				t.Errorf("%s, %s: status = %d, body %s, want %s", tt.name, path, w.Code, w.Body, tt.code)
+			}
+			if len(payments.deposits)+len(payments.transfers) != 0 {
+				t.Errorf("%s, %s: the payment was attempted", tt.name, path)
+			}
+		}
+	}
+}
+
+// Повтор получает тот же ответ, а в логе видно, что деньги второй раз не двигались.
+func TestReplayLooksTheSame(t *testing.T) {
+	t.Parallel()
+
+	for path, body := range map[string]string{
+		"/v1/accounts":  `{"owner_ref":"client-1","currency":"KZT"}`,
+		"/v1/deposits":  goodDeposit,
+		"/v1/transfers": goodTransfer,
+	} {
+		var bodies []string
+		for _, replayed := range []bool{false, true} {
+			accounts := succeed()
+			accounts.open = func(app.RequestKey, string, string) (domain.Account, bool, error) { return account, replayed, nil }
+			payments := &stubPayments{receipt: app.Receipt{TransactionID: uuid.MustParse(transactionID)}, replayed: replayed}
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			h := httpapi.NewHandler(accounts, payments, httpapi.NewHealth(nil, logger), logger, time.Second)
+
+			w := request(t, h, http.MethodPost, path, body)
+			if w.Code != http.StatusCreated || !strings.Contains(logs.String(), fmt.Sprintf("replayed=%v", replayed)) {
+				t.Errorf("%s: status = %d, logs = %s", path, w.Code, logs.String())
+			}
+			bodies = append(bodies, w.Header().Get("Location")+w.Body.String())
+		}
+		if bodies[0] != bodies[1] {
+			t.Errorf("%s: first = %s, second = %s", path, bodies[0], bodies[1])
 		}
 	}
 }

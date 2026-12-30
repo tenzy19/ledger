@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"time"
 	"uuid"
 
@@ -14,13 +15,40 @@ import (
 
 var _ app.Transactor = (*Store)(nil)
 
+const (
+	// maxRetries — сколько раз повторить транзакцию, которую отменила сама база.
+	maxRetries = 3
+	// retryPause — наибольшая пауза перед первым повтором, дальше она удваивается.
+	retryPause = 20 * time.Millisecond
+)
+
 // InTx выполняет fn в одной транзакции. Уровень указан явно, чтобы он не зависел
 // от настроек сервера: от потерянных обновлений защищает блокировка счетов.
+//
+// Если транзакцию отменила сама база, fn выполняется заново. После ошибки связи
+// повтора нет: неизвестно, прошёл ли COMMIT. Повторит клиент, с тем же ключом.
 func (s *Store) InTx(ctx context.Context, fn func(app.Tx) error) error {
 	options := pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
-	return classify(pgx.BeginTxFunc(ctx, s.pool, options, func(t pgx.Tx) error {
-		return fn(tx{t})
-	}))
+	for retry := 0; ; retry++ {
+		err := pgx.BeginTxFunc(ctx, s.pool, options, func(t pgx.Tx) error {
+			return fn(tx{t})
+		})
+		reason, canceled := canceledByDatabase(err)
+		if !canceled || retry == maxRetries {
+			return classify(err)
+		}
+		// Повторы прячут беду от клиента, но не должны прятать её от нас: взаимная
+		// блокировка значит, что какой-то сценарий берёт счета не по порядку.
+		s.logger.WarnContext(ctx, "transaction is retried", "reason", reason, "retry", retry+1)
+
+		// Пауза случайная, чтобы соперники не столкнулись снова.
+		pause := rand.N(retryPause << retry) //nolint:gosec // случайность здесь не для защиты
+		select {
+		case <-ctx.Done():
+			return classify(err)
+		case <-time.After(pause):
+		}
+	}
 }
 
 // tx выполняет запросы внутри открытой транзакции. Ошибки базы разбирает InTx.

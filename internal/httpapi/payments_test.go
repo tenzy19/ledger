@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -29,19 +28,23 @@ const (
 // stubPayments запоминает запросы и отвечает тем, что задал тест.
 type stubPayments struct {
 	receipt   app.Receipt
+	replayed  bool
 	err       error
+	keys      []app.RequestKey
 	deposits  []app.Deposit
 	transfers []app.Transfer
 }
 
-func (s *stubPayments) Deposit(_ context.Context, d app.Deposit) (app.Receipt, error) {
+func (s *stubPayments) Deposit(_ context.Context, key app.RequestKey, d app.Deposit) (app.Receipt, bool, error) {
+	s.keys = append(s.keys, key)
 	s.deposits = append(s.deposits, d)
-	return s.receipt, s.err
+	return s.receipt, s.replayed, s.err
 }
 
-func (s *stubPayments) Transfer(_ context.Context, t app.Transfer) (app.Receipt, error) {
+func (s *stubPayments) Transfer(_ context.Context, key app.RequestKey, t app.Transfer) (app.Receipt, bool, error) {
+	s.keys = append(s.keys, key)
 	s.transfers = append(s.transfers, t)
-	return s.receipt, s.err
+	return s.receipt, s.replayed, s.err
 }
 
 func paymentsHandler(payments httpapi.Payments, logs *bytes.Buffer) http.Handler {
@@ -78,8 +81,8 @@ func TestTransfer(t *testing.T) {
 		asked := app.Transfer{
 			From: uuid.MustParse(fromID), To: uuid.MustParse(toID), Amount: 150_000, Currency: "KZT", Description: "Перевод",
 		}
-		if len(stub.transfers) != 1 || stub.transfers[0] != asked {
-			t.Errorf("%s: asked for %+v", name, stub.transfers)
+		if len(stub.transfers) != 1 || stub.transfers[0] != asked || stub.keys[0] != sentKey {
+			t.Errorf("%s: asked for %+v with keys %+v", name, stub.transfers, stub.keys)
 		}
 		if !strings.Contains(logs.String(), `"transaction_id":"`+transactionID+`"`) {
 			t.Errorf("%s: no transaction_id in logs: %s", name, logs.String())
@@ -100,8 +103,8 @@ func TestDeposit(t *testing.T) {
 		t.Errorf("status = %d, body = %s\nwant %s", w.Code, got, want)
 	}
 	asked := app.Deposit{To: uuid.MustParse(toID), Amount: 150_000, Currency: "KZT", Description: "Касса"}
-	if len(stub.deposits) != 1 || stub.deposits[0] != asked {
-		t.Errorf("asked for %+v", stub.deposits)
+	if len(stub.deposits) != 1 || stub.deposits[0] != asked || stub.keys[0] != sentKey {
+		t.Errorf("asked for %+v with keys %+v", stub.deposits, stub.keys)
 	}
 }
 
@@ -121,6 +124,7 @@ func TestPaymentRefusals(t *testing.T) {
 		{domain.ErrAccountNotActive, 422, "account_not_active"},
 		{domain.ErrCurrencyMismatch, 422, "currency_mismatch"},
 		{domain.ErrInsufficientFunds, 422, "insufficient_funds"},
+		{app.ErrKeyReused, 422, "idempotency_key_reused"},
 		{app.ErrUnavailable, 503, "try_again"},
 		{domain.ErrOverflow, 500, "internal_error"},
 	} {
@@ -166,22 +170,5 @@ func TestPaymentsRejectAmbiguousBodies(t *testing.T) {
 	w := request(t, paymentsHandler(&stubPayments{}, nil), http.MethodPost, "/v1/deposits", strings.Replace(goodDeposit, toID, "42", 1))
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("deposit to a bad UUID: status = %d", w.Code)
-	}
-}
-
-func TestClientIDIsRequiredForPayments(t *testing.T) {
-	t.Parallel()
-
-	stub := &stubPayments{}
-	for path, body := range map[string]string{"/v1/deposits": goodDeposit, "/v1/transfers": goodTransfer} {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
-		w := httptest.NewRecorder()
-		paymentsHandler(stub, nil).ServeHTTP(w, r)
-		if w.Code != http.StatusBadRequest {
-			t.Errorf("%s: status = %d", path, w.Code)
-		}
-	}
-	if len(stub.deposits)+len(stub.transfers) != 0 {
-		t.Error("a payment without X-Client-Id was attempted")
 	}
 }

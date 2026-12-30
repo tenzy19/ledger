@@ -61,10 +61,27 @@ func (t shiftedTx) LockAccounts(ctx context.Context, ids ...uuid.UUID) ([]domain
 
 // books — сервис на настоящей базе и всё, что нужно тестам, чтобы его проверить.
 type books struct {
-	*app.Payments
+	payments *app.Payments
 	accounts *app.Accounts
 	store    *timeMachine
 	pool     *pgxpool.Pool
+}
+
+// newKey возвращает ключ, под которым ещё ничего не присылали.
+func newKey() app.RequestKey {
+	return app.RequestKey{ClientID: "test", Key: uuid.NewV7().String()}
+}
+
+// Deposit пополняет счёт новым запросом.
+func (b *books) Deposit(ctx context.Context, d app.Deposit) (app.Receipt, error) {
+	receipt, _, err := b.payments.Deposit(ctx, newKey(), d)
+	return receipt, err
+}
+
+// Transfer переводит деньги новым запросом.
+func (b *books) Transfer(ctx context.Context, t app.Transfer) (app.Receipt, error) {
+	receipt, _, err := b.payments.Transfer(ctx, newKey(), t)
+	return receipt, err
 }
 
 // Все проверки идут на одном контейнере и по очереди. После каждой учёт обязан
@@ -74,12 +91,12 @@ func TestPayments(t *testing.T) {
 
 	pool := open(t, pgtest.Start(t)+"&pool_max_conns=32")
 	migrate(t, pool)
-	store := &timeMachine{Store: postgres.NewStore(pool), pool: pool}
+	store := &timeMachine{Store: newStore(pool), pool: pool}
 	payments, err := app.NewPayments(store)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &books{Payments: payments, accounts: app.NewAccounts(store), store: store, pool: pool}
+	b := &books{payments: payments, accounts: app.NewAccounts(store), store: store, pool: pool}
 
 	for _, tt := range []struct {
 		name string
@@ -92,7 +109,15 @@ func TestPayments(t *testing.T) {
 		{"1000 параллельных переводов между 10 счетами", testParallelTransfers},
 		{"50 параллельных списаний: проходит ровно 10", testParallelWithdrawals},
 		{"встречные переводы не попадают во взаимную блокировку", testOppositeTransfers},
-		{"взаимную блокировку предлагаем повторить", testDeadlock},
+		{"после взаимной блокировки транзакция повторяется", testDeadlock},
+		{"повторов не больше трёх", testRetries},
+		{"повтор запроса не двигает деньги", testRepeat},
+		{"30 одновременных запросов с одним ключом", testParallelRepeats},
+		{"тот же ключ с другим запросом", testKeyReused},
+		{"отказ освобождает ключ", testRefusalFreesTheKey},
+		{"двойник ждёт исхода первого запроса", testTwinWaitsForRollback},
+		{"старые ключи удаляются", testDeleteKeys},
+		{"ключ удалили посреди запроса", testKeyVanishes},
 		{"день определяется после блокировки", testDayAfterLock},
 		{"день счёта не идёт назад", testDayNeverGoesBack},
 		{"база сама не даёт испортить проводки", testDatabaseGuards},
@@ -350,36 +375,90 @@ func testOppositeTransfers(t *testing.T, b *books) {
 }
 
 // Две транзакции берут по одному счёту и просят второй. LockAccounts так не делает,
-// поэтому круг собран вручную. База разрывает его, откатив одну из транзакций, и
-// вызывающему нужно предложить повтор, а не сообщать о сбое.
+// поэтому круг собран вручную. База разрывает его, откатив одну из транзакций. Она
+// должна выполниться заново, и вызывающие ничего не заметят.
 func testDeadlock(t *testing.T, b *books) {
 	alice, bob := b.open(t, "KZT", 1_000), b.open(t, "KZT", 1_000)
 
 	var holding, wg sync.WaitGroup
 	holding.Add(2)
-	results := make(chan error, 2)
+	var attempts atomic.Int64
 	for _, order := range [][2]uuid.UUID{{alice, bob}, {bob, alice}} {
 		wg.Go(func() {
-			results <- b.store.InTx(t.Context(), func(tx app.Tx) error {
-				_, _, err := tx.LockAccounts(t.Context(), order[0])
+			meet := sync.OnceFunc(func() {
 				holding.Done()
-				if err != nil {
+				holding.Wait()
+			})
+			err := b.store.InTx(t.Context(), func(tx app.Tx) error {
+				attempts.Add(1)
+				if _, _, err := tx.LockAccounts(t.Context(), order[0]); err != nil {
 					return err
 				}
-				holding.Wait()
-				_, _, err = tx.LockAccounts(t.Context(), order[1])
-				return err
+				meet()
+				if _, _, err := tx.LockAccounts(t.Context(), order[1]); err != nil {
+					return err
+				}
+				return b.post(t.Context(), tx, order[0], order[1], 100)
 			})
+			if err != nil {
+				t.Errorf("transaction: %v", err)
+			}
 		})
 	}
 	wg.Wait()
 
-	first, second := <-results, <-results
-	if first == nil {
-		first, second = second, first
+	if got := attempts.Load(); got != 3 {
+		t.Errorf("attempts = %d, want 3: two transactions and one retry", got)
 	}
-	if !errors.Is(first, app.ErrUnavailable) || second != nil {
-		t.Errorf("errors = %v and %v, want one ErrUnavailable and one success", first, second)
+	// Повтор не должен провести деньги дважды.
+	if b.balance(t, alice) != 1_000 || b.balance(t, bob) != 1_000 {
+		t.Errorf("balances = %d and %d, want 1000", b.balance(t, alice), b.balance(t, bob))
+	}
+}
+
+func testRetries(t *testing.T, b *books) {
+	alice, bob := b.open(t, "KZT", 1_000), b.open(t, "KZT", 0)
+
+	for _, tt := range []struct {
+		name     string
+		err      error
+		attempts int
+		busy     bool // клиенту предлагаем повторить самому
+	}{
+		{name: "взаимная блокировка", err: &pgconn.PgError{Code: "40P01"}, attempts: 4, busy: true},
+		{name: "конфликт сериализации", err: &pgconn.PgError{Code: "40001"}, attempts: 4, busy: true},
+		// Прошёл ли COMMIT, неизвестно, поэтому сами такое не повторяем.
+		{name: "исход неизвестен", err: &pgconn.PgError{Code: "40003"}, attempts: 1, busy: true},
+		{name: "сервер остановлен", err: &pgconn.PgError{Code: "57P01"}, attempts: 1, busy: true},
+		{name: "нарушено ограничение", err: &pgconn.PgError{Code: "23514"}, attempts: 1},
+		{name: "отказ сценария", err: domain.ErrInsufficientFunds, attempts: 1},
+	} {
+		attempts := 0
+		err := b.store.InTx(t.Context(), func(tx app.Tx) error {
+			attempts++
+			if err := b.post(t.Context(), tx, alice, bob, 100); err != nil {
+				t.Errorf("%s: %v", tt.name, err)
+			}
+			return tt.err
+		})
+		if attempts != tt.attempts || !errors.Is(err, tt.err) || errors.Is(err, app.ErrUnavailable) != tt.busy {
+			t.Errorf("%s: attempts = %d, error = %v", tt.name, attempts, err)
+		}
+	}
+	if got := b.balance(t, alice); got != 1_000 {
+		t.Errorf("balance = %d: a failed attempt has left a trace", got)
+	}
+
+	// Срок запроса вышел во время попытки: новая уже никому не нужна.
+	ctx, cancel := context.WithCancel(t.Context())
+	attempts := 0
+	err := b.store.InTx(ctx, func(app.Tx) error {
+		attempts++
+		cancel()
+		return &pgconn.PgError{Code: "40P01"}
+	})
+	if attempts != 1 || !errors.Is(err, app.ErrUnavailable) {
+		t.Errorf("canceled request: attempts = %d, error = %v", attempts, err)
 	}
 }
 
@@ -407,7 +486,7 @@ func testDayAfterLock(t *testing.T, b *books) {
 		receipt, err := b.Transfer(t.Context(), app.Transfer{From: alice, To: bob, Amount: 1, Currency: "KZT"})
 		done <- result{receipt, err}
 	}()
-	b.waitForLock(t)
+	b.waitForLocks(t, 1)
 
 	time.Sleep(1100 * time.Millisecond) // полночь наступает, пока перевод ждёт
 	if err := locker.Commit(t.Context()); err != nil {
@@ -515,6 +594,7 @@ func testMigrationKeepsMoney(t *testing.T, b *books) {
 	if got := b.transactions(t); got != before {
 		t.Errorf("transactions = %d, want %d", got, before)
 	}
+	migrate(t, b.pool) // более поздние миграции успели откатиться
 }
 
 // check проверяет правила учёта по всей базе.
@@ -529,6 +609,7 @@ func (b *books) check(t *testing.T) {
 			GROUP BY a.id HAVING a.last_booking_date IS DISTINCT FROM max(e.booking_date)`,
 		"остатки в записях не складываются": `SELECT 1 FROM (
 			SELECT balance_after - sum(amount) OVER (PARTITION BY account_id ORDER BY id) AS diff FROM entries) WHERE diff <> 0`,
+		"ключ без итога операции": `SELECT 1 FROM idempotency_keys WHERE result IS NULL`,
 		"поздняя запись с ранним днём": `SELECT 1 FROM (
 			SELECT booking_date - lag(booking_date) OVER (PARTITION BY account_id ORDER BY id) AS days FROM entries) WHERE days < 0`,
 	} {
@@ -542,7 +623,7 @@ func (b *books) check(t *testing.T) {
 // open открывает счёт и, если нужно, пополняет его.
 func (b *books) open(t *testing.T, currency string, funds int64) uuid.UUID {
 	t.Helper()
-	account, err := b.accounts.Open(t.Context(), "client", currency)
+	account, _, err := b.accounts.Open(t.Context(), newKey(), "client", currency)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,8 +675,13 @@ func (b *books) bank(t *testing.T, currency string) domain.Account {
 
 func (b *books) transactions(t *testing.T) int {
 	t.Helper()
+	return b.count(t, "transactions")
+}
+
+func (b *books) count(t *testing.T, table string) int {
+	t.Helper()
 	var count int
-	if err := b.pool.QueryRow(t.Context(), `SELECT count(*) FROM transactions`).Scan(&count); err != nil {
+	if err := b.pool.QueryRow(t.Context(), `SELECT count(*) FROM `+table).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	return count
@@ -608,20 +694,20 @@ func (b *books) exec(t *testing.T, sql string, args ...any) {
 	}
 }
 
-// waitForLock ждёт, пока кто-нибудь в базе не встанет в очередь за блокировкой.
-func (b *books) waitForLock(t *testing.T) {
+// waitForLocks ждёт, пока в базе не встанут в очередь за блокировкой столько запросов.
+func (b *books) waitForLocks(t *testing.T, want int) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		var waiting bool
-		err := b.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted)`).Scan(&waiting)
+		var waiting int
+		err := b.pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks WHERE NOT granted`).Scan(&waiting)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if waiting {
+		if waiting >= want {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("nobody waits for the lock")
+			t.Fatalf("waiting for a lock: %d, want %d", waiting, want)
 		}
 	}
 }

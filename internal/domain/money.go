@@ -37,8 +37,8 @@ func ParseCurrency(code string) (Currency, error) {
 // Money — сумма в минимальных единицах валюты: тиынах, центах. Дробные числа для
 // денег не годятся: в float64 выражение 0.1 + 0.2 не равно 0.3.
 type Money struct {
-	Minor    int64
-	Currency Currency
+	Minor    int64    `json:"minor"`
+	Currency Currency `json:"currency"`
 }
 
 // Add складывает суммы одной валюты.

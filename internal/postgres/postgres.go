@@ -48,6 +48,21 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error
 	return nil
 }
 
+// canceledByDatabase узнаёт ошибки, после которых транзакцию можно сразу выполнить
+// заново: база отменила её целиком, ничего не записав.
+func canceledByDatabase(err error) (reason string, canceled bool) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40P01":
+			return "deadlock", true
+		case "40001":
+			return "serialization_failure", true
+		}
+	}
+	return "", false
+}
+
 // classify помечает ошибки связи, перегрузки и вышедшего срока: после них запрос
 // имеет смысл повторить. Всё остальное — ошибка в самом сервисе или в данных.
 func classify(err error) error {

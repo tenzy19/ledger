@@ -1,113 +1,28 @@
 package app_test
 
 import (
-	"context"
 	"errors"
-	"strings"
 	"testing"
-	"time"
 	"uuid"
 
 	"github.com/tenzy19/ledger/internal/app"
 	"github.com/tenzy19/ledger/internal/domain"
 )
 
-// fakeBooks — учёт в памяти. Настоящие блокировки и ограничения проверяют тесты
-// пакета postgres, здесь важен только порядок действий сценария.
-type fakeBooks struct {
-	accounts map[uuid.UUID]domain.Account
-	bank     uuid.UUID
-	steps    []string
-	posted   []domain.Posting
-	err      error // чем ответит InTx вместо COMMIT
-}
-
-func (f *fakeBooks) InTx(_ context.Context, fn func(app.Tx) error) error {
-	f.steps = append(f.steps, "begin")
-	if err := fn(f); err != nil {
-		return err
-	}
-	return f.err
-}
-
-func (f *fakeBooks) SystemAccountID(context.Context, domain.Currency) (uuid.UUID, error) {
-	return f.bank, nil
-}
-
-// LockAccounts отвечает, что по часам базы в Алматы только что наступило 18 января.
-func (f *fakeBooks) LockAccounts(_ context.Context, ids ...uuid.UUID) ([]domain.Account, time.Time, error) {
-	f.steps = append(f.steps, "lock")
-	accounts := make([]domain.Account, len(ids))
-	for i, id := range ids {
-		account, ok := f.accounts[id]
-		if !ok {
-			return nil, time.Time{}, domain.ErrAccountNotFound
-		}
-		accounts[i] = account
-	}
-	return accounts, time.Date(2027, 1, 17, 19, 0, 0, 0, time.UTC), nil
-}
-
-func (f *fakeBooks) Post(_ context.Context, p domain.Posting) (uuid.UUID, error) {
-	f.steps = append(f.steps, "post")
-	f.posted = append(f.posted, p)
-	return uuid.NewV7(), nil
-}
-
-type fixture struct {
-	*app.Payments
-	books       *fakeBooks
-	alice, bob  uuid.UUID
-	bank        uuid.UUID
-	allPayments map[string]func(minor int64, currency, description string) (app.Receipt, error)
-}
-
-func newFixture(t *testing.T) fixture {
-	t.Helper()
-	account := func(kind domain.AccountKind, balance int64) domain.Account {
-		return domain.Account{
-			ID: uuid.NewV7(), Kind: kind, Status: domain.StatusActive, AllowNegative: kind == domain.KindSystem,
-			Balance: domain.Money{Minor: balance, Currency: domain.KZT}, Held: domain.Money{Currency: domain.KZT},
-		}
-	}
-	alice, bob, bank := account(domain.KindClient, 1000), account(domain.KindClient, 0), account(domain.KindSystem, -1000)
-	books := &fakeBooks{
-		bank:     bank.ID,
-		accounts: map[uuid.UUID]domain.Account{alice.ID: alice, bob.ID: bob, bank.ID: bank},
-	}
-	payments, err := app.NewPayments(books)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fixture{
-		Payments: payments, books: books, alice: alice.ID, bob: bob.ID, bank: bank.ID,
-		allPayments: map[string]func(int64, string, string) (app.Receipt, error){
-			"пополнение": func(minor int64, currency, description string) (app.Receipt, error) {
-				return payments.Deposit(t.Context(), app.Deposit{To: bob.ID, Amount: minor, Currency: currency, Description: description})
-			},
-			"перевод": func(minor int64, currency, description string) (app.Receipt, error) {
-				return payments.Transfer(t.Context(), app.Transfer{
-					From: alice.ID, To: bob.ID, Amount: minor, Currency: currency, Description: description,
-				})
-			},
-		},
-	}
-}
-
 func TestTransferUsesTheDayOfTheLock(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	receipt, err := f.Transfer(t.Context(), app.Transfer{From: f.alice, To: f.bob, Amount: 400, Currency: "KZT", Description: "Обед"})
+	receipt, replayed, err := f.Transfer(t.Context(), key, f.regularTransfer)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if got := strings.Join(f.books.steps, " "); got != "begin lock post" {
+	if got := f.books.takeSteps(); got != "begin claim lock post save" {
 		t.Errorf("steps = %q", got)
 	}
-	if receipt.BookingDate.String() != "2027-01-18" || receipt.FromBalanceAfter.Minor != 600 {
-		t.Errorf("receipt = %+v", receipt)
+	if replayed || receipt.BookingDate.String() != "2027-01-18" || receipt.FromBalanceAfter.Minor != 600 {
+		t.Errorf("receipt = %+v, replayed = %v", receipt, replayed)
 	}
 	p := f.books.posted[0]
 	if p.Kind != domain.TransactionTransfer || p.Description != "Обед" ||
@@ -120,7 +35,7 @@ func TestDepositComesFromTheBank(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	receipt, err := f.Deposit(t.Context(), app.Deposit{To: f.bob, Amount: 400, Currency: "KZT"})
+	receipt, _, err := f.Deposit(t.Context(), key, f.openingDeposit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,13 +68,18 @@ func TestPaymentsRejectBadInputWithoutTouchingTheDatabase(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
-			for name, pay := range f.allPayments {
-				if _, err := pay(tt.minor, tt.currency, tt.description); !errors.Is(err, tt.want) {
-					t.Errorf("%s: error = %v, want %v", name, err, tt.want)
-				}
+			_, _, err := f.Deposit(t.Context(), key,
+				app.Deposit{To: f.bob, Amount: tt.minor, Currency: tt.currency, Description: tt.description})
+			if !errors.Is(err, tt.want) {
+				t.Errorf("deposit: error = %v, want %v", err, tt.want)
 			}
-			if len(f.books.steps) != 0 {
-				t.Errorf("steps = %v, want none", f.books.steps)
+			_, _, err = f.Transfer(t.Context(), key,
+				app.Transfer{From: f.alice, To: f.bob, Amount: tt.minor, Currency: tt.currency, Description: tt.description})
+			if !errors.Is(err, tt.want) {
+				t.Errorf("transfer: error = %v, want %v", err, tt.want)
+			}
+			if got := f.books.takeSteps(); got != "" {
+				t.Errorf("steps = %q, want none", got)
 			}
 		})
 	}
@@ -167,9 +87,9 @@ func TestPaymentsRejectBadInputWithoutTouchingTheDatabase(t *testing.T) {
 	t.Run("перевод самому себе", func(t *testing.T) {
 		t.Parallel()
 		f := newFixture(t)
-		_, err := f.Transfer(t.Context(), app.Transfer{From: f.alice, To: f.alice, Amount: 1, Currency: "KZT"})
-		if !errors.Is(err, domain.ErrSameAccount) || len(f.books.steps) != 0 {
-			t.Errorf("error = %v, steps = %v", err, f.books.steps)
+		_, _, err := f.Transfer(t.Context(), key, app.Transfer{From: f.alice, To: f.alice, Amount: 1, Currency: "KZT"})
+		if got := f.books.takeSteps(); !errors.Is(err, domain.ErrSameAccount) || got != "" {
+			t.Errorf("error = %v, steps = %q", err, got)
 		}
 	})
 }
@@ -182,18 +102,21 @@ func TestBankAccountsAreOutOfReach(t *testing.T) {
 	other.ID = uuid.NewV7()
 	f.books.accounts[other.ID] = other
 
-	for name, pay := range map[string]func() (app.Receipt, error){
-		"перевод со счёта банка": func() (app.Receipt, error) {
-			return f.Transfer(t.Context(), app.Transfer{From: f.bank, To: f.bob, Amount: 1, Currency: "KZT"})
+	for name, pay := range map[string]func() error{
+		"перевод со счёта банка": func() error {
+			_, _, err := f.Transfer(t.Context(), key, app.Transfer{From: f.bank, To: f.bob, Amount: 1, Currency: "KZT"})
+			return err
 		},
-		"перевод на счёт банка": func() (app.Receipt, error) {
-			return f.Transfer(t.Context(), app.Transfer{From: f.alice, To: f.bank, Amount: 1, Currency: "KZT"})
+		"перевод на счёт банка": func() error {
+			_, _, err := f.Transfer(t.Context(), key, app.Transfer{From: f.alice, To: f.bank, Amount: 1, Currency: "KZT"})
+			return err
 		},
-		"пополнение счёта банка": func() (app.Receipt, error) {
-			return f.Deposit(t.Context(), app.Deposit{To: other.ID, Amount: 1, Currency: "KZT"})
+		"пополнение счёта банка": func() error {
+			_, _, err := f.Deposit(t.Context(), key, app.Deposit{To: other.ID, Amount: 1, Currency: "KZT"})
+			return err
 		},
 	} {
-		if _, err := pay(); !errors.Is(err, domain.ErrAccountNotFound) {
+		if err := pay(); !errors.Is(err, domain.ErrAccountNotFound) {
 			t.Errorf("%s: error = %v, want ErrAccountNotFound", name, err)
 		}
 	}
@@ -207,10 +130,9 @@ func TestFailedCommitGivesNoReceipt(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	f.books.err = app.ErrUnavailable
-	for name, pay := range f.allPayments {
-		if receipt, err := pay(1, "KZT", ""); !errors.Is(err, app.ErrUnavailable) || receipt != (app.Receipt{}) {
-			t.Errorf("%s: receipt = %+v, error = %v", name, receipt, err)
-		}
+	f.books.commitErr = app.ErrUnavailable
+	receipt, replayed, err := f.Transfer(t.Context(), key, f.regularTransfer)
+	if !errors.Is(err, app.ErrUnavailable) || replayed || receipt != (app.Receipt{}) {
+		t.Errorf("receipt = %+v, replayed = %v, error = %v", receipt, replayed, err)
 	}
 }

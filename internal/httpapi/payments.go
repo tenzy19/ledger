@@ -35,7 +35,8 @@ type transferResponse struct {
 }
 
 func (a *api) deposit(w http.ResponseWriter, r *http.Request) error {
-	if err := requireClient(r); err != nil {
+	key, err := requestKey(r)
+	if err != nil {
 		return err
 	}
 	var req depositRequest
@@ -47,13 +48,13 @@ func (a *api) deposit(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	receipt, err := a.payments.Deposit(r.Context(), app.Deposit{
+	receipt, replayed, err := a.payments.Deposit(r.Context(), key, app.Deposit{
 		To: to, Amount: req.Amount, Currency: req.Currency, Description: req.Description,
 	})
 	if err != nil {
 		return err
 	}
-	a.logger.InfoContext(r.Context(), "deposit posted", "transaction_id", receipt.TransactionID)
+	a.logger.InfoContext(r.Context(), "deposit posted", "transaction_id", receipt.TransactionID, "replayed", replayed)
 
 	writeJSON(w, http.StatusCreated, "application/json", depositResponse{
 		TransactionID: receipt.TransactionID,
@@ -63,7 +64,8 @@ func (a *api) deposit(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (a *api) transfer(w http.ResponseWriter, r *http.Request) error {
-	if err := requireClient(r); err != nil {
+	key, err := requestKey(r)
+	if err != nil {
 		return err
 	}
 	var req transferRequest
@@ -79,13 +81,13 @@ func (a *api) transfer(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	receipt, err := a.payments.Transfer(r.Context(), app.Transfer{
+	receipt, replayed, err := a.payments.Transfer(r.Context(), key, app.Transfer{
 		From: from, To: to, Amount: req.Amount, Currency: req.Currency, Description: req.Description,
 	})
 	if err != nil {
 		return err
 	}
-	a.logger.InfoContext(r.Context(), "transfer posted", "transaction_id", receipt.TransactionID)
+	a.logger.InfoContext(r.Context(), "transfer posted", "transaction_id", receipt.TransactionID, "replayed", replayed)
 
 	writeJSON(w, http.StatusCreated, "application/json", transferResponse{
 		TransactionID:    receipt.TransactionID,

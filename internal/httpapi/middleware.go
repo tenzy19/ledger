@@ -9,6 +9,8 @@ import (
 	"runtime/debug"
 	"time"
 	"uuid"
+
+	"github.com/tenzy19/ledger/internal/app"
 )
 
 // statusClientLeft пишем только в лог: ответ никто не получит. Код 499 для этого
@@ -47,7 +49,7 @@ func (a *api) handle(next endpoint) http.Handler {
 				"status", rec.status,
 				"code", code,
 				"duration_ms", time.Since(start).Milliseconds(),
-				"client_id", truncate(r.Header.Get("X-Client-Id"), maxClientIDLength),
+				"client_id", truncate(r.Header.Get(clientIDHeader), app.MaxClientIDLength),
 			)
 		}()
 

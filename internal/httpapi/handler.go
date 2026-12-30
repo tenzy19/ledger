@@ -16,14 +16,14 @@ import (
 
 // Accounts — сценарии со счетами, которые нужны обработчикам.
 type Accounts interface {
-	Open(ctx context.Context, ownerRef, currency string) (domain.Account, error)
+	Open(ctx context.Context, key app.RequestKey, ownerRef, currency string) (account domain.Account, replayed bool, err error)
 	Get(ctx context.Context, id uuid.UUID) (domain.Account, error)
 }
 
 // Payments — сценарии с деньгами, которые нужны обработчикам.
 type Payments interface {
-	Deposit(ctx context.Context, d app.Deposit) (app.Receipt, error)
-	Transfer(ctx context.Context, t app.Transfer) (app.Receipt, error)
+	Deposit(ctx context.Context, key app.RequestKey, d app.Deposit) (receipt app.Receipt, replayed bool, err error)
+	Transfer(ctx context.Context, key app.RequestKey, t app.Transfer) (receipt app.Receipt, replayed bool, err error)
 }
 
 // pingTimeout — сколько ждать ответа базы на проверку готовности.

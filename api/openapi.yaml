@@ -1,10 +1,14 @@
 openapi: 3.1.0
 info:
   title: ledger
-  version: 0.2.0
+  version: 0.3.0
   description: |
     Учебный сервис банковского учёта. Суммы передаются целым числом в тиынах
     или центах.
+
+    Любой POST можно безопасно повторить с тем же Idempotency-Key: придёт прежний
+    ответ, а операция второй раз не выполнится. Повторять нужно, если ответа нет
+    или пришёл 503.
 
 paths:
   /v1/accounts:
@@ -12,6 +16,7 @@ paths:
       summary: Открыть клиентский счёт
       parameters:
         - $ref: "#/components/parameters/ClientId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -39,6 +44,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Account" }
         "400": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
         "500": { $ref: "#/components/responses/Problem" }
         "503": { $ref: "#/components/responses/Problem" }
 
@@ -64,9 +70,9 @@ paths:
   /v1/deposits:
     post:
       summary: Пополнить счёт со счёта банка
-      description: Повтор запроса пока пополнит счёт второй раз.
       parameters:
         - $ref: "#/components/parameters/ClientId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -105,9 +111,9 @@ paths:
   /v1/transfers:
     post:
       summary: Перевести деньги между клиентскими счетами
-      description: Повтор запроса пока переведёт деньги второй раз.
       parameters:
         - $ref: "#/components/parameters/ClientId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -168,8 +174,18 @@ components:
       name: X-Client-Id
       in: header
       required: true
-      schema: { type: string, maxLength: 100 }
+      schema: { type: string, minLength: 1, maxLength: 100, pattern: "^[ -~]+$" }
       description: Кто вызывает. Это не защита, в настоящем банке здесь был бы mTLS или токен.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 255, pattern: "^[ -~]+$" }
+      description: |
+        Ключ запроса, обычно случайный UUID. У каждого клиента ключи свои. Сервис
+        помнит их 72 часа: более поздний повтор выполнит операцию ещё раз. Отказ
+        освобождает ключ, и повтор проверится заново.
+      example: 7d0f6d0c-0a38-4f0e-9a83-1c1f4d1c6b11
 
   responses:
     Problem:
@@ -231,6 +247,8 @@ components:
           type: string
           enum:
             - invalid_request
+            - idempotency_key_required
+            - idempotency_key_reused
             - not_found
             - method_not_allowed
             - account_not_found
