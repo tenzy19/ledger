@@ -19,7 +19,7 @@ import (
 
 const newAccount = `{"owner_ref":"client-1","currency":"KZT"}`
 
-// Весь путь: миграции, запуск, открытие счёта по HTTP и остановка посреди запроса.
+// Весь путь: миграции, запуск, счета и пополнение по HTTP, остановка посреди перевода.
 func TestServiceEndToEnd(t *testing.T) {
 	dbURL := pgtest.Start(t)
 	addr := freeAddr(t)
@@ -45,6 +45,7 @@ func TestServiceEndToEnd(t *testing.T) {
 		t.Fatalf("open: status = %d, error = %v, body %s", status, err, created)
 	}
 	var account struct {
+		ID   string `json:"id"`
 		IBAN string `json:"iban"`
 	}
 	if err := json.Unmarshal(created, &account); err != nil {
@@ -59,7 +60,18 @@ func TestServiceEndToEnd(t *testing.T) {
 		t.Errorf("read: status = %d, error = %v\nread    = %s\ncreated = %s", status, err, read, created)
 	}
 
-	// Запрос ждёт блокировку в базе, и в это время сервис просят остановиться.
+	_, header, _, err = call(t.Context(), http.MethodPost, base+"/v1/accounts", newAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := strings.TrimPrefix(header.Get("Location"), "/v1/accounts/")
+	status, _, body, err := call(t.Context(), http.MethodPost, base+"/v1/deposits",
+		`{"to_account":"`+account.ID+`","amount":1000,"currency":"KZT"}`)
+	if err != nil || status != http.StatusCreated {
+		t.Fatalf("deposit: status = %d, error = %v, body %s", status, err, body)
+	}
+
+	// Перевод ждёт блокировку в базе, и в это время сервис просят остановиться.
 	locker, err := pgx.Connect(t.Context(), dbURL)
 	if err != nil {
 		t.Fatal(err)
@@ -70,9 +82,10 @@ func TestServiceEndToEnd(t *testing.T) {
 	}
 	inFlight := make(chan int, 1)
 	go func() {
-		status, _, _, err := call(t.Context(), http.MethodPost, base+"/v1/accounts", newAccount)
+		status, _, _, err := call(t.Context(), http.MethodPost, base+"/v1/transfers",
+			`{"from_account":"`+account.ID+`","to_account":"`+to+`","amount":400,"currency":"KZT"}`)
 		if err != nil {
-			t.Errorf("request in flight: %v", err)
+			t.Errorf("transfer in flight: %v", err)
 		}
 		inFlight <- status
 	}()
@@ -100,7 +113,7 @@ func TestServiceEndToEnd(t *testing.T) {
 	}
 
 	if status := <-inFlight; status != http.StatusCreated {
-		t.Errorf("request in flight: status = %d, want 201", status)
+		t.Errorf("transfer in flight: status = %d, want 201", status)
 	}
 	select {
 	case err := <-stopped:
@@ -109,6 +122,15 @@ func TestServiceEndToEnd(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("service did not stop")
+	}
+
+	// Обещанный клиенту перевод действительно в базе.
+	var fromBalance, toBalance int64
+	err = locker.QueryRow(t.Context(),
+		`SELECT (SELECT balance FROM accounts WHERE id = $1), (SELECT balance FROM accounts WHERE id = $2)`,
+		account.ID, to).Scan(&fromBalance, &toBalance)
+	if err != nil || fromBalance != 600 || toBalance != 400 {
+		t.Errorf("balances = %d and %d, error = %v, want 600 and 400", fromBalance, toBalance, err)
 	}
 }
 

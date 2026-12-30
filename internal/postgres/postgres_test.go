@@ -23,6 +23,8 @@ import (
 
 // Все проверки идут на одном контейнере и по очереди.
 func TestStore(t *testing.T) {
+	t.Parallel()
+
 	url := pgtest.Start(t)
 	pool := open(t, url)
 	migrate(t, pool)

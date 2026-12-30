@@ -51,8 +51,13 @@ type Account struct {
 	// Balance — сколько денег на счёте.
 	Balance Money
 	// Held — сколько из них заморожено под будущие списания.
-	Held      Money
-	CreatedAt time.Time
+	Held Money
+	// AllowNegative разрешает минус. Так бывает только у счетов банка.
+	AllowNegative bool
+	// LastBookingDate — операционный день последней записи. У счёта без записей
+	// дата нулевая.
+	LastBookingDate Date
+	CreatedAt       time.Time
 }
 
 // Currency — валюта счёта.

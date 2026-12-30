@@ -57,11 +57,14 @@ func classify(err error) error {
 		netErr     net.Error
 	)
 	switch {
+	case errors.Is(err, app.ErrUnavailable): // уже помечена
+		return err
 	case errors.As(err, &pgErr):
-		// Классы SQLSTATE: 08 — связь, 53 — не хватает ресурсов,
+		// Классы SQLSTATE: 08 — связь, 40 — база сама откатила транзакцию,
+		// например из-за взаимной блокировки, 53 — не хватает ресурсов,
 		// 57 — вмешательство оператора, например остановка сервера.
 		switch pgErr.Code[:2] {
-		case "08", "53", "57":
+		case "08", "40", "53", "57":
 		default:
 			return err
 		}

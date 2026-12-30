@@ -28,6 +28,7 @@ func (a *api) handle(next endpoint) http.Handler {
 		defer cancel()
 		w.Header().Set("X-Request-Id", requestID)
 		rec := &statusRecorder{ResponseWriter: w}
+		var code string // код ошибки для лога, у успешного запроса пустой
 
 		defer func() {
 			if p := recover(); p != nil {
@@ -35,6 +36,7 @@ func (a *api) handle(next endpoint) http.Handler {
 					panic(p)
 				}
 				a.logger.ErrorContext(ctx, "handler panicked", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+				code = errInternal.code
 				if rec.status == 0 {
 					errInternal.write(rec, requestID)
 				}
@@ -43,6 +45,7 @@ func (a *api) handle(next endpoint) http.Handler {
 				"method", r.Method,
 				"path", r.URL.Path,
 				"status", rec.status,
+				"code", code,
 				"duration_ms", time.Since(start).Milliseconds(),
 				"client_id", truncate(r.Header.Get("X-Client-Id"), maxClientIDLength),
 			)
@@ -58,6 +61,7 @@ func (a *api) handle(next endpoint) http.Handler {
 			return
 		}
 		p := toProblem(err)
+		code = p.code
 		if p.status >= http.StatusInternalServerError {
 			a.logger.ErrorContext(ctx, "request failed", "error", err)
 		}

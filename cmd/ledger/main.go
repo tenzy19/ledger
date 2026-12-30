@@ -62,6 +62,12 @@ func run(ctx context.Context, logger *slog.Logger, args []string, getenv func(st
 		return postgres.Migrate(ctx, pool, logger)
 	}
 
+	store := postgres.NewStore(pool)
+	payments, err := app.NewPayments(store)
+	if err != nil {
+		return err
+	}
+
 	// Порт занимаем до запуска сервера, чтобы сразу увидеть ошибку «адрес занят».
 	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", cfg.HTTPAddr)
 	if err != nil {
@@ -69,8 +75,8 @@ func run(ctx context.Context, logger *slog.Logger, args []string, getenv func(st
 	}
 
 	health := httpapi.NewHealth(pool.Ping, logger)
-	accounts := app.NewAccounts(postgres.NewStore(pool))
-	server := newServer(logger, httpapi.NewHandler(accounts, health, logger, cfg.RequestTimeout))
+	handler := httpapi.NewHandler(app.NewAccounts(store), payments, health, logger, cfg.RequestTimeout)
+	server := newServer(logger, handler)
 	return serve(ctx, logger, server, ln, health)
 }
 

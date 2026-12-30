@@ -62,7 +62,7 @@ func handler(accounts httpapi.Accounts, logs *bytes.Buffer) http.Handler {
 	if logs != nil {
 		logger = slog.New(httpapi.NewLogHandler(slog.NewJSONHandler(logs, nil)))
 	}
-	return httpapi.NewHandler(accounts, httpapi.NewHealth(nil, logger), logger, time.Second)
+	return httpapi.NewHandler(accounts, nil, httpapi.NewHealth(nil, logger), logger, time.Second)
 }
 
 func request(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
@@ -275,7 +275,7 @@ func TestHealth(t *testing.T) {
 	var pingErr error
 	logger := slog.New(slog.DiscardHandler)
 	health := httpapi.NewHealth(func(context.Context) error { return pingErr }, logger)
-	h := httpapi.NewHandler(succeed(), health, logger, time.Second)
+	h := httpapi.NewHandler(succeed(), nil, health, logger, time.Second)
 	status := func(path string) int {
 		return request(t, h, http.MethodGet, path, "").Code
 	}
