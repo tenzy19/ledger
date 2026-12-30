@@ -1,6 +1,7 @@
 package postgres_test
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -191,6 +192,46 @@ func testTwinWaitsForRollback(t *testing.T, b *books) {
 	close(release)
 	wg.Wait()
 
+	if got := b.balance(t, alice); got != 900 {
+		t.Errorf("balance = %d, want 900", got)
+	}
+}
+
+// Экземпляр начал перевод и завис: соединение открыто, а запросов больше нет. База
+// должна отменить транзакцию сама, иначе повтор не дождётся ни ключа, ни счетов.
+func testAbandonedTransaction(t *testing.T, b *books) {
+	var timeout string
+	err := b.pool.QueryRow(t.Context(), `SHOW idle_in_transaction_session_timeout`).Scan(&timeout)
+	if err != nil || timeout != "5s" {
+		t.Errorf("idle timeout = %q, error = %v, want 5s", timeout, err)
+	}
+
+	alice, bob := b.open(t, "KZT", 1_000), b.open(t, "KZT", 0)
+	key := newKey()
+	// Этому экземпляру срок задан короче, чтобы тест не ждал пять секунд.
+	frozen := newStore(open(t, b.pool.Config().ConnString()+"&idle_in_transaction_session_timeout=300"))
+	err = frozen.InTx(t.Context(), func(tx app.Tx) error {
+		if _, err := tx.ClaimKey(t.Context(), key, []byte("hash")); err != nil {
+			return err
+		}
+		if _, _, err := tx.LockAccounts(t.Context(), alice, bob); err != nil {
+			return err
+		}
+
+		// Он завис, и клиент повторил запрос через другой экземпляр.
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		_, replayed, err := b.payments.Transfer(ctx, key, app.Transfer{From: alice, To: bob, Amount: 100, Currency: "KZT"})
+		if err != nil || replayed {
+			t.Errorf("repeat: replayed = %v, error = %v", replayed, err)
+		}
+
+		// Он очнулся и продолжает, но транзакции уже нет.
+		return tx.SaveResult(t.Context(), key, []byte(`{}`))
+	})
+	if !errors.Is(err, app.ErrUnavailable) {
+		t.Errorf("abandoned transaction: error = %v, want ErrUnavailable", err)
+	}
 	if got := b.balance(t, alice); got != 900 {
 		t.Errorf("balance = %d, want 900", got)
 	}

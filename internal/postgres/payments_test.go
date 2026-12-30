@@ -116,6 +116,7 @@ func TestPayments(t *testing.T) {
 		{"тот же ключ с другим запросом", testKeyReused},
 		{"отказ освобождает ключ", testRefusalFreesTheKey},
 		{"двойник ждёт исхода первого запроса", testTwinWaitsForRollback},
+		{"брошенная транзакция не держит ключ и счета", testAbandonedTransaction},
 		{"старые ключи удаляются", testDeleteKeys},
 		{"ключ удалили посреди запроса", testKeyVanishes},
 		{"день определяется после блокировки", testDayAfterLock},
