@@ -53,16 +53,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: make up
-      - name: Открыть счета, пополнить и перевести
+      - name: Открыть счета, пополнить, перевести и повторить перевод
         run: |
-          api() { curl --fail-with-body --silent --show-error -H 'X-Client-Id: ci' "localhost:8080$@"; }
-          api /readyz
-          from=$(api /v1/accounts -d '{"owner_ref":"ci","currency":"KZT"}' | jq -er .id)
-          to=$(api /v1/accounts -d '{"owner_ref":"ci","currency":"KZT"}' | jq -er .id)
-          api /v1/deposits -d "{\"to_account\":\"$from\",\"amount\":1000,\"currency\":\"KZT\"}"
-          api /v1/transfers -d "{\"from_account\":\"$from\",\"to_account\":\"$to\",\"amount\":400,\"currency\":\"KZT\"}"
-          api "/v1/accounts/$from" | jq -e '.balance == 600'
-          api "/v1/accounts/$to" | jq -e '.balance == 400'
+          get() { curl --fail-with-body --silent --show-error "localhost:8080$1"; }
+          # post путь ключ тело
+          post() {
+            curl --fail-with-body --silent --show-error \
+              -H 'X-Client-Id: ci' -H "Idempotency-Key: $2" "localhost:8080$1" -d "$3"
+          }
+          get /readyz
+          from=$(post /v1/accounts open-1 '{"owner_ref":"ci","currency":"KZT"}' | jq -er .id)
+          to=$(post /v1/accounts open-2 '{"owner_ref":"ci","currency":"KZT"}' | jq -er .id)
+          post /v1/deposits deposit-1 "{\"to_account\":\"$from\",\"amount\":1000,\"currency\":\"KZT\"}"
+          transfer="{\"from_account\":\"$from\",\"to_account\":\"$to\",\"amount\":400,\"currency\":\"KZT\"}"
+          first=$(post /v1/transfers transfer-1 "$transfer")
+          test "$(post /v1/transfers transfer-1 "$transfer")" = "$first"
+          get "/v1/accounts/$from" | jq -e '.balance == 600'
+          get "/v1/accounts/$to" | jq -e '.balance == 400'
       - name: Остановить по сигналу
         run: |
           docker compose stop api

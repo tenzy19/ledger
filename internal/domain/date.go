@@ -32,3 +32,18 @@ func (d Date) Before(other Date) bool {
 func (d Date) String() string {
 	return fmt.Sprintf("%04d-%02d-%02d", d.Year, int(d.Month), d.Day)
 }
+
+// MarshalText записывает день так же, как String.
+func (d Date) MarshalText() ([]byte, error) {
+	return []byte(d.String()), nil
+}
+
+// UnmarshalText читает день в виде 2027-01-18.
+func (d *Date) UnmarshalText(text []byte) error {
+	t, err := time.Parse(time.DateOnly, string(text))
+	if err != nil {
+		return fmt.Errorf("parse date: %w", err)
+	}
+	*d = DateOf(t)
+	return nil
+}

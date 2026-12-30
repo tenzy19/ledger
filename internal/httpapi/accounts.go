@@ -6,12 +6,15 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/tenzy19/ledger/internal/app"
 	"github.com/tenzy19/ledger/internal/domain"
 )
 
 const (
-	maxBodyBytes      = 64 << 10
-	maxClientIDLength = 100
+	maxBodyBytes = 64 << 10
+
+	clientIDHeader = "X-Client-Id"
+	keyHeader      = "Idempotency-Key"
 )
 
 type openAccountRequest struct {
@@ -33,7 +36,8 @@ type accountResponse struct {
 }
 
 func (a *api) openAccount(w http.ResponseWriter, r *http.Request) error {
-	if err := requireClient(r); err != nil {
+	key, err := requestKey(r)
+	if err != nil {
 		return err
 	}
 	var req openAccountRequest
@@ -41,11 +45,12 @@ func (a *api) openAccount(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	account, err := a.accounts.Open(r.Context(), req.OwnerRef, req.Currency)
+	account, replayed, err := a.accounts.Open(r.Context(), key, req.OwnerRef, req.Currency)
 	if err != nil {
 		return err
 	}
-	a.logger.InfoContext(r.Context(), "account opened", "account_id", account.ID, "iban", account.IBAN.Masked())
+	a.logger.InfoContext(r.Context(), "account opened",
+		"account_id", account.ID, "iban", account.IBAN.Masked(), "replayed", replayed)
 
 	w.Header().Set("Location", "/v1/accounts/"+account.ID.String())
 	return writeAccount(w, http.StatusCreated, account)
@@ -82,13 +87,15 @@ func writeAccount(w http.ResponseWriter, status int, account domain.Account) err
 	return nil
 }
 
-// requireClient проверяет, что вызывающий сервис назвал себя. Это не защита: в
-// настоящем банке здесь был бы mTLS или токен.
-func requireClient(r *http.Request) error {
-	if id := r.Header.Get("X-Client-Id"); id == "" || len(id) > maxClientIDLength {
-		return invalidRequest("X-Client-Id header is required, at most 100 bytes")
+// requestKey узнаёт, кто прислал изменяющий запрос и под каким ключом. Имя клиента
+// здесь не защита: в настоящем банке был бы mTLS или токен.
+func requestKey(r *http.Request) (app.RequestKey, error) {
+	for _, name := range []string{clientIDHeader, keyHeader} {
+		if len(r.Header.Values(name)) > 1 {
+			return app.RequestKey{}, invalidRequest(name + " header must appear once")
+		}
 	}
-	return nil
+	return app.NewRequestKey(r.Header.Get(clientIDHeader), r.Header.Get(keyHeader))
 }
 
 // decode читает из тела ровно один объект и не прощает неоднозначности: опечатка

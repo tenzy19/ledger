@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -62,7 +63,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string, getenv func(st
 		return postgres.Migrate(ctx, pool, logger)
 	}
 
-	store := postgres.NewStore(pool)
+	store := postgres.NewStore(pool, logger)
 	payments, err := app.NewPayments(store)
 	if err != nil {
 		return err
@@ -73,6 +74,14 @@ func run(ctx context.Context, logger *slog.Logger, args []string, getenv func(st
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+
+	// Воркер должен закончить раньше, чем закроется пул. Свой контекст нужен ему на
+	// случай, когда сервер упал сам и сигнала остановки не было.
+	workCtx, stopWorkers := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer stopWorkers()
+	workers.Go(func() { app.NewKeyCleaner(store, logger).Run(workCtx) })
 
 	health := httpapi.NewHealth(pool.Ping, logger)
 	handler := httpapi.NewHandler(app.NewAccounts(store), payments, health, logger, cfg.RequestTimeout)

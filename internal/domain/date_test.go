@@ -50,3 +50,22 @@ func TestDateBefore(t *testing.T) {
 		}
 	}
 }
+
+func TestDateText(t *testing.T) {
+	t.Parallel()
+
+	day := domain.Date{Year: 2027, Month: 1, Day: 18}
+	text, err := day.MarshalText()
+	if err != nil || string(text) != "2027-01-18" {
+		t.Errorf("text = %s, error = %v", text, err)
+	}
+	var read domain.Date
+	if err := read.UnmarshalText(text); err != nil || read != day {
+		t.Errorf("read = %+v, error = %v", read, err)
+	}
+	for _, bad := range []string{"", "2027-1-18", "2027-02-30", "2027-01-18T00:00:00Z"} {
+		if err := read.UnmarshalText([]byte(bad)); err == nil {
+			t.Errorf("%q: want an error", bad)
+		}
+	}
+}

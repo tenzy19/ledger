@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 	"uuid"
 
@@ -15,32 +16,32 @@ import (
 
 // Store выполняет запросы сервиса.
 type Store struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	logger *slog.Logger
 }
 
 var _ app.AccountStore = (*Store)(nil)
 
 // NewStore создаёт хранилище поверх пула соединений.
-func NewStore(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+func NewStore(pool *pgxpool.Pool, logger *slog.Logger) *Store {
+	return &Store{pool: pool, logger: logger}
 }
 
 // accountColumns перечисляет колонки в том порядке, в котором их читает scanAccount.
 const accountColumns = `id, iban, owner_ref, kind, status, currency, balance, held, allow_negative, last_booking_date, created_at`
 
 // NextAccountNumber берёт следующий номер из последовательности. Два запроса
-// никогда не получат один номер, даже из разных экземпляров сервиса.
-func (s *Store) NextAccountNumber(ctx context.Context) (int64, error) {
+// никогда не получат один номер, даже из разных экземпляров сервиса. Откат
+// транзакции номер не возвращает.
+func (t tx) NextAccountNumber(ctx context.Context) (int64, error) {
 	var number int64
-	if err := s.pool.QueryRow(ctx, `SELECT nextval('iban_seq')`).Scan(&number); err != nil {
-		return 0, classify(err)
-	}
-	return number, nil
+	err := t.QueryRow(ctx, `SELECT nextval('iban_seq')`).Scan(&number)
+	return number, err
 }
 
 // CreateAccount открывает клиентский счёт с нулевым балансом.
-func (s *Store) CreateAccount(ctx context.Context, a domain.NewAccount) (domain.Account, error) {
-	row := s.pool.QueryRow(ctx,
+func (t tx) CreateAccount(ctx context.Context, a domain.NewAccount) (domain.Account, error) {
+	row := t.QueryRow(ctx,
 		`INSERT INTO accounts (iban, owner_ref, kind, currency)
 		 VALUES ($1, $2, $3, $4)
 		 RETURNING `+accountColumns,

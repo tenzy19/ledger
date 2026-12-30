@@ -16,9 +16,7 @@ var ErrUnavailable = errors.New("storage unavailable")
 
 // AccountStore хранит счета.
 type AccountStore interface {
-	// NextAccountNumber выдаёт номер, который ещё никому не доставался.
-	NextAccountNumber(ctx context.Context) (int64, error)
-	CreateAccount(ctx context.Context, account domain.NewAccount) (domain.Account, error)
+	Transactor
 	// Account возвращает domain.ErrAccountNotFound, если счёта нет.
 	Account(ctx context.Context, id uuid.UUID) (domain.Account, error)
 }
@@ -33,32 +31,36 @@ func NewAccounts(store AccountStore) *Accounts {
 	return &Accounts{store: store}
 }
 
-// Open открывает клиентский счёт и выдаёт ему ИИК.
-func (a *Accounts) Open(ctx context.Context, ownerRef, currencyCode string) (domain.Account, error) {
+// Open открывает клиентский счёт и выдаёт ему ИИК. Повтор с тем же ключом вернёт
+// счёт таким, каким он был при открытии; replayed говорит, что это повтор.
+func (a *Accounts) Open(
+	ctx context.Context, key RequestKey, ownerRef, currencyCode string,
+) (account domain.Account, replayed bool, err error) {
 	if err := domain.ValidateOwnerRef(ownerRef); err != nil {
-		return domain.Account{}, err
+		return domain.Account{}, false, err
 	}
 	currency, err := domain.ParseCurrency(currencyCode)
 	if err != nil {
-		return domain.Account{}, err
+		return domain.Account{}, false, err
 	}
 
-	// Номер берётся отдельно от вставки. Если вставка не удастся, номер
-	// пропадёт: дыры в нумерации ничему не мешают.
-	number, err := a.store.NextAccountNumber(ctx)
-	if err != nil {
-		return domain.Account{}, fmt.Errorf("next account number: %w", err)
-	}
-	iban, err := domain.NewIBAN(number)
-	if err != nil {
-		return domain.Account{}, fmt.Errorf("new IBAN: %w", err)
-	}
-
-	account, err := a.store.CreateAccount(ctx, domain.NewAccount{IBAN: iban, OwnerRef: ownerRef, Currency: currency})
-	if err != nil {
-		return domain.Account{}, fmt.Errorf("create account: %w", err)
-	}
-	return account, nil
+	hash := requestHash("open_account", ownerRef, string(currency))
+	return once(ctx, a.store, key, hash, func(tx Tx) (domain.Account, error) {
+		// Если транзакция откатится, номер пропадёт: дыры в нумерации ничему не мешают.
+		number, err := tx.NextAccountNumber(ctx)
+		if err != nil {
+			return domain.Account{}, fmt.Errorf("next account number: %w", err)
+		}
+		iban, err := domain.NewIBAN(number)
+		if err != nil {
+			return domain.Account{}, fmt.Errorf("new IBAN: %w", err)
+		}
+		account, err := tx.CreateAccount(ctx, domain.NewAccount{IBAN: iban, OwnerRef: ownerRef, Currency: currency})
+		if err != nil {
+			return domain.Account{}, fmt.Errorf("create account: %w", err)
+		}
+		return account, nil
+	})
 }
 
 // Get возвращает счёт по идентификатору.

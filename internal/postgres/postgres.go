@@ -18,10 +18,29 @@ import (
 	"github.com/tenzy19/ledger/migrations"
 )
 
+const (
+	// idleTimeout — сколько база терпит транзакцию, в которой ничего не происходит.
+	// Если экземпляр завис или пропала сеть, база об этом не узнает. Брошенная
+	// транзакция держала бы ключ и счета, пока соединение не признают мёртвым, а
+	// это обычно больше двух часов. Живой сервис таких пауз не делает.
+	idleTimeout     = "5s"
+	idleTimeoutName = "idle_in_transaction_session_timeout"
+	// idleTimeoutCode — код ошибки, с которой база закрывает такое соединение.
+	idleTimeoutCode = "25P03"
+)
+
 // Open создаёт пул соединений. Соединения открываются по мере надобности,
 // поэтому доступность базы здесь не проверяется: это делает /readyz.
 func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("parse database address: %w", err)
+	}
+	// Значение из адреса базы важнее.
+	if _, ok := cfg.ConnConfig.RuntimeParams[idleTimeoutName]; !ok {
+		cfg.ConnConfig.RuntimeParams[idleTimeoutName] = idleTimeout
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open pool: %w", err)
 	}
@@ -48,6 +67,21 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error
 	return nil
 }
 
+// canceledByDatabase узнаёт ошибки, после которых транзакцию можно сразу выполнить
+// заново: база отменила её целиком, ничего не записав.
+func canceledByDatabase(err error) (reason string, canceled bool) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40P01":
+			return "deadlock", true
+		case "40001":
+			return "serialization_failure", true
+		}
+	}
+	return "", false
+}
+
 // classify помечает ошибки связи, перегрузки и вышедшего срока: после них запрос
 // имеет смысл повторить. Всё остальное — ошибка в самом сервисе или в данных.
 func classify(err error) error {
@@ -66,7 +100,9 @@ func classify(err error) error {
 		switch pgErr.Code[:2] {
 		case "08", "40", "53", "57":
 		default:
-			return err
+			if pgErr.Code != idleTimeoutCode {
+				return err
+			}
 		}
 	// context.DeadlineExceeded тоже подходит под net.Error.
 	case errors.As(err, &connectErr), errors.As(err, &netErr), errors.Is(err, io.ErrUnexpectedEOF):

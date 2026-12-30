@@ -42,22 +42,25 @@ var (
 )
 
 // Account — счёт. Balance и Held всегда в одной валюте.
+//
+// Теги нужны ответам, сохранённым под ключами идемпотентности. Если переименовать
+// поле в теге, ответы, записанные прежней версией, не прочитаются.
 type Account struct {
-	ID       uuid.UUID
-	IBAN     IBAN
-	OwnerRef string
-	Kind     AccountKind
-	Status   AccountStatus
+	ID       uuid.UUID     `json:"id"`
+	IBAN     IBAN          `json:"iban"`
+	OwnerRef string        `json:"owner_ref"`
+	Kind     AccountKind   `json:"kind"`
+	Status   AccountStatus `json:"status"`
 	// Balance — сколько денег на счёте.
-	Balance Money
+	Balance Money `json:"balance"`
 	// Held — сколько из них заморожено под будущие списания.
-	Held Money
+	Held Money `json:"held"`
 	// AllowNegative разрешает минус. Так бывает только у счетов банка.
-	AllowNegative bool
+	AllowNegative bool `json:"allow_negative"`
 	// LastBookingDate — операционный день последней записи. У счёта без записей
 	// дата нулевая.
-	LastBookingDate Date
-	CreatedAt       time.Time
+	LastBookingDate Date      `json:"last_booking_date,omitzero"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // Currency — валюта счёта.

@@ -21,6 +21,8 @@ func (p *problem) Error() string { return p.code }
 var (
 	errUnknownPath     = &problem{status: http.StatusNotFound, code: "not_found", title: "Unknown path"}
 	errWrongMethod     = &problem{status: http.StatusMethodNotAllowed, code: "method_not_allowed", title: "Method not allowed"}
+	errKeyRequired     = &problem{status: http.StatusBadRequest, code: "idempotency_key_required", title: "Idempotency-Key header is required"}
+	errKeyReused       = &problem{status: http.StatusUnprocessableEntity, code: "idempotency_key_reused", title: "Idempotency key belongs to another request"}
 	errAccountNotFound = &problem{status: http.StatusNotFound, code: "account_not_found", title: "Account not found"}
 	errNotActive       = &problem{status: http.StatusUnprocessableEntity, code: "account_not_active", title: "Account is not active"}
 	errCurrency        = &problem{status: http.StatusUnprocessableEntity, code: "currency_mismatch", title: "Currencies differ"}
@@ -40,6 +42,14 @@ func toProblem(err error) *problem {
 	switch {
 	case errors.As(err, &p):
 		return p
+	case errors.Is(err, app.ErrInvalidClientID):
+		return invalidRequest("X-Client-Id header is required, at most 100 printable ASCII characters")
+	case errors.Is(err, app.ErrKeyRequired):
+		return errKeyRequired
+	case errors.Is(err, app.ErrInvalidKey):
+		return invalidRequest("Idempotency-Key header must be at most 255 printable ASCII characters")
+	case errors.Is(err, app.ErrKeyReused):
+		return errKeyReused
 	case errors.Is(err, domain.ErrAccountNotFound):
 		return errAccountNotFound
 	case errors.Is(err, domain.ErrInvalidOwner):

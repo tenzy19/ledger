@@ -28,10 +28,10 @@ func TestStore(t *testing.T) {
 	url := pgtest.Start(t)
 	pool := open(t, url)
 	migrate(t, pool)
-	accounts := app.NewAccounts(postgres.NewStore(pool))
+	accounts := app.NewAccounts(newStore(pool))
 
 	t.Run("открытый счёт читается обратно", func(t *testing.T) {
-		opened, err := accounts.Open(t.Context(), "client-1", "KZT")
+		opened, _, err := accounts.Open(t.Context(), newKey(), "client-1", "KZT")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,7 +64,7 @@ func TestStore(t *testing.T) {
 		var wg sync.WaitGroup
 		for range count {
 			wg.Go(func() {
-				account, err := accounts.Open(t.Context(), "client-2", "USD")
+				account, _, err := accounts.Open(t.Context(), newKey(), "client-2", "USD")
 				if err != nil {
 					t.Error(err)
 					return
@@ -158,16 +158,18 @@ func TestStore(t *testing.T) {
 		}
 
 		// Чтение ждёт блокировку, пока сервер не прервёт его по statement_timeout.
-		impatient := postgres.NewStore(open(t, url+"&statement_timeout=100"))
+		impatient := newStore(open(t, url+"&statement_timeout=100"))
 		if _, err := impatient.Account(t.Context(), uuid.NewV7()); !errors.Is(err, app.ErrUnavailable) {
 			t.Errorf("error = %v, want ErrUnavailable", err)
 		}
 	})
 
 	t.Run("нарушение ограничения не предлагает повторить", func(t *testing.T) {
-		store := postgres.NewStore(pool)
 		taken := domain.NewAccount{IBAN: "KZ699990000000000001", OwnerRef: "x", Currency: domain.KZT}
-		_, err := store.CreateAccount(t.Context(), taken)
+		err := newStore(pool).InTx(t.Context(), func(tx app.Tx) error {
+			_, err := tx.CreateAccount(t.Context(), taken)
+			return err
+		})
 		if err == nil || errors.Is(err, app.ErrUnavailable) {
 			t.Errorf("error = %v, want a permanent error", err)
 		}
@@ -195,10 +197,17 @@ func TestUnreachableDatabaseIsUnavailable(t *testing.T) {
 
 	// Порт 1 никто не слушает.
 	pool := open(t, "postgres://ledger:ledger@127.0.0.1:1/ledger?sslmode=disable&connect_timeout=2")
-	_, err := postgres.NewStore(pool).NextAccountNumber(t.Context())
-	if !errors.Is(err, app.ErrUnavailable) {
-		t.Errorf("error = %v, want ErrUnavailable", err)
+	store := newStore(pool)
+	if _, _, err := app.NewAccounts(store).Open(t.Context(), newKey(), "client-1", "KZT"); !errors.Is(err, app.ErrUnavailable) {
+		t.Errorf("open: error = %v, want ErrUnavailable", err)
 	}
+	if _, err := store.DeleteKeys(t.Context(), time.Hour, 1); !errors.Is(err, app.ErrUnavailable) {
+		t.Errorf("delete keys: error = %v, want ErrUnavailable", err)
+	}
+}
+
+func newStore(pool *pgxpool.Pool) *postgres.Store {
+	return postgres.NewStore(pool, slog.New(slog.DiscardHandler))
 }
 
 func open(t *testing.T, url string) *pgxpool.Pool {
